@@ -167,6 +167,11 @@ the whole prompt, the first token after `/` names the command. Arguments retain
 interior spaces, tabs, blank lines, indentation and CRLF. Only spaces or tabs
 after the command token and at most one following line break are removed.
 
+Argument expansion is `expandCommandTemplate` in `../opencode/command-template.js`,
+re-exported here as `expandCommandGoalObjective`. The HaoCode compatibility
+server's command route calls the same function, so a template expands the same
+way in a scheduled run and in a chat command.
+
 ### Why arguments are sliced from the prompt
 
 Slicing preserves instructions and formatting in later paragraphs. Splitting

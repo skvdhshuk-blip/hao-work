@@ -2,8 +2,9 @@ import express from 'express';
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 
-// The setup file `loopback-supertest.js` is what this checks: a server bound
-// to every interface lets another process on 127.0.0.1 answer the request.
+// supertest binds the servers it starts to 127.0.0.1, the address it sends
+// the request to. A server bound to every interface lets another process on
+// that port answer the request instead.
 describe('supertest servers in the web suite', () => {
   it('listen on the loopback address the request goes to, and only there', async () => {
     const app = express();

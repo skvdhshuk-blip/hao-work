@@ -106,6 +106,9 @@ if (is_array($provider['headers'] ?? null)) {
 $maxTurns = normalizePositiveInt($request['maxTurns'] ?? null)
     ?? normalizePositiveInt(getenv('HAOWORK_HAOCODE_MAX_TURNS'))
     ?? DEFAULT_MAX_TURNS;
+// An explicit empty list means the run has no tools at all. AskUserQuestion is
+// registered outside allowedTools, so it is switched off for such a run too.
+$allowedTools = normalizeTools($request['allowedTools'] ?? null);
 // HITL mode: ask, smart (default), or auto. Unknown values always fall back
 // to smart. All smart/auto adjudication happens inside the HaoCode SDK; this
 // worker only forwards the stream (including SDK-emitted auto_decision
@@ -139,14 +142,14 @@ $configArguments = [
     'maxTurns' => $maxTurns,
     'maxBudgetUsd' => isset($request['maxBudgetUsd']) ? (float) $request['maxBudgetUsd'] : null,
     'permissionMode' => 'bypass_permissions',
-    'allowedTools' => normalizeTools($request['allowedTools'] ?? null),
+    'allowedTools' => $allowedTools,
     'appendSystemPrompt' => $agentPrompt ?? normalizeString($request['appendSystemPrompt'] ?? null),
     'thinkingEnabled' => (bool) ($request['thinkingEnabled'] ?? false),
     'onThinking' => static fn (string $delta): mixed => emit(['type' => 'thinking', 'text' => $delta]),
     'ephemeral' => false,
     'sessionId' => $sessionId,
     'interruptOn' => $hitlMode === 'auto' ? [] : normalizeInterrupts($request['interruptOn'] ?? null),
-    'enableAskUser' => true,
+    'enableAskUser' => $allowedTools !== [],
     'hitlMode' => $hitlMode,
     'hitlReviewModel' => $hitlReviewModel,
     'hitlAllowlistPath' => $hitlAllowlistPath,
@@ -154,6 +157,12 @@ $configArguments = [
 ];
 if ($providerHeaders !== []) {
     $configArguments['headers'] = $providerHeaders;
+}
+// A session the user moved to another project keeps its transcript, so the
+// SDK's resume check would refuse the new cwd. The compatibility server asks
+// for the override only for such sessions; older vendored SDKs have no flag.
+if (($request['allowCwdOverride'] ?? false) === true && property_exists(HaoCodeConfig::class, 'allowCwdOverride')) {
+    $configArguments['allowCwdOverride'] = true;
 }
 // Image attachments (data URIs, file paths, URLs) for native multimodal input.
 $images = [];
@@ -230,6 +239,8 @@ try {
 
     $action = normalizeString($request['action'] ?? null) ?? 'run';
 
+    // `compact` names the compatibility server's tool-less summary run and takes
+    // the ordinary run path below; only an interrupt resume has a path of its own.
     if ($action === 'resume_interrupt') {
         $interruptId = normalizeString($request['interruptId'] ?? null);
         if ($sessionId === null || $interruptId === null) {

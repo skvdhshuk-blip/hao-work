@@ -8,7 +8,11 @@ Fresh runs dogfood the SDK's first-class Agent/Runner API: run-invariant setting
 
 An optional structured `agent` request field (`{ name, prompt?, model?: { providerID, modelID } }`) binds an OpenCode agent definition to the SDK `Agent`: `name` becomes the Agent name (default `haowork`), `prompt` fills the `appendSystemPrompt` slot (appended to the default coding system prompt — deliberately not `systemPrompt`, which would replace the default), and `model.modelID` overrides the provider section's model id. A structured `agent.prompt` takes precedence over the legacy top-level `appendSystemPrompt` field.
 
+A resumed session keeps the working directory its transcript was recorded under, and the SDK refuses a config `cwd` that differs from it. The optional `allowCwdOverride: true` request field is forwarded to `HaoCodeConfig` when the vendored SDK has that flag, so a session the user moved to another project runs its tools there.
+
 Long-running tasks have no practical turn limit by default (`PHP_INT_MAX`). A positive `maxTurns` value in a worker request takes precedence; otherwise `HAOWORK_HAOCODE_MAX_TURNS` can impose a process-wide finite limit. Invalid and non-positive values fall back to the next valid level. Users can still stop an active run through Hao Work's abort control.
+
+An explicit empty `allowedTools` list means the run has no tools at all. The SDK registers `AskUserQuestion` outside `allowedTools`, so the worker switches that tool off as well when the normalized list is empty. A request that omits `allowedTools` keeps the default tool list and keeps asking.
 
 ## HITL modes
 
@@ -16,7 +20,7 @@ The worker accepts optional `hitlMode` / `hitlReviewModel` request fields and fo
 
 - `ask` (default): every configured tool interrupt is emitted for human approval.
 - `smart`: the SDK classifies each interrupt batch by deterministic rule (`HitlPolicy`), sends gray-zone actions to a guardian review (`HitlReviewer`, a tool-less `HaoCode::structured()` call with a 30-second budget, using `hitlReviewModel` or the run's model), and auto-settles batches it can; anything red-lined, malformed, unsure, or circuit-broken escalates to a human with a per-action reason. Automatically settled actions never produce an interrupt.
-- `auto`: tool interrupts are auto-approved; `AskUserQuestion` still interrupts in every mode.
+- `auto`: tool interrupts are auto-approved; `AskUserQuestion` still interrupts, except in a run with an empty tool list.
 
 Each decided action produces one event line on the stream (emitted by the SDK, forwarded verbatim):
 

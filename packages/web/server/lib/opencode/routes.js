@@ -168,14 +168,11 @@ export const registerOpenCodeRoutes = (app, dependencies) => {
       // are two answers: the UI announces the version either way and offers
       // the Update action only when `upgrade.supported` is true.
       const capability = getOpenCodeUpgradeCapability();
-      const [healthResponse, latestVersion] = await Promise.all([
-        fetch(buildOpenCodeUrl('/api/info', ''), {
-          method: 'GET',
-          headers: { Accept: 'application/json', ...getOpenCodeAuthHeaders() },
-          signal: AbortSignal.timeout(OPENCODE_INFO_TIMEOUT_MS),
-        }),
-        fetchLatestOpenCodeVersion(),
-      ]);
+      const healthResponse = await fetch(buildOpenCodeUrl('/api/info', ''), {
+        method: 'GET',
+        headers: { Accept: 'application/json', ...getOpenCodeAuthHeaders() },
+        signal: AbortSignal.timeout(OPENCODE_INFO_TIMEOUT_MS),
+      });
       const info = await healthResponse.json().catch(() => null);
       if (!healthResponse.ok) {
         return res.status(healthResponse.status).json({
@@ -184,6 +181,13 @@ export const registerOpenCodeRoutes = (app, dependencies) => {
         });
       }
       const currentVersion = typeof info?.version === 'string' ? info.version.replace(/^v/, '') : null;
+      // HaoCode speaks the OpenCode 2 wire and has no OpenCode install behind
+      // it: an npm release updates nothing here, so the registry is not asked
+      // and nothing is announced.
+      if (info?._fe_agentEngine === 'haocode') {
+        return res.json({ available: false, currentVersion, latestVersion: null, upgrade: capability });
+      }
+      const latestVersion = await fetchLatestOpenCodeVersion();
       if (!currentVersion || !latestVersion) {
         return res.json({ available: null, currentVersion, latestVersion: latestVersion || null, upgrade: capability });
       }

@@ -24,6 +24,9 @@ final class HaoCodeConfig
     public ?string $hitlAllowlistPath;
     public array $images;
     public mixed $sandbox;
+    public bool $allowCwdOverride;
+    public array $allowedTools;
+    public bool $enableAskUser;
 
     public function __construct(mixed ...$options)
     {
@@ -35,6 +38,9 @@ final class HaoCodeConfig
         $this->hitlAllowlistPath = $options['hitlAllowlistPath'] ?? null;
         $this->images = $options['images'] ?? [];
         $this->sandbox = $options['sandbox'] ?? null;
+        $this->allowCwdOverride = $options['allowCwdOverride'] ?? false;
+        $this->allowedTools = $options['allowedTools'] ?? [];
+        $this->enableAskUser = $options['enableAskUser'] ?? false;
     }
 }
 
@@ -50,6 +56,8 @@ final class Agent
     public ?string $hitlAllowlistPath;
     public array $headers;
     public mixed $sandbox = null;
+    public array $allowedTools;
+    public bool $enableAskUser;
 
     public function __construct(mixed ...$options)
     {
@@ -63,6 +71,8 @@ final class Agent
         $this->hitlAllowlistPath = $options['hitlAllowlistPath'] ?? null;
         $this->headers = $options['headers'] ?? [];
         $this->sandbox = $options['sandbox'] ?? null;
+        $this->allowedTools = $options['allowedTools'] ?? [];
+        $this->enableAskUser = $options['enableAskUser'] ?? false;
     }
 }
 
@@ -237,6 +247,19 @@ final class HaoCode
             ]));
             return;
         }
+        if ($prompt === 'report tools') {
+            yield new Message(type: 'result', text: json_encode([
+                'allowedTools' => $config->allowedTools,
+                'enableAskUser' => $config->enableAskUser,
+            ]));
+            return;
+        }
+        if ($prompt === 'report cwd override') {
+            yield new Message(type: 'result', text: json_encode([
+                'allowCwdOverride' => $config->allowCwdOverride,
+            ]));
+            return;
+        }
         if ($prompt === 'report images') {
             yield new Message(type: 'result', text: json_encode([
                 'images' => $config->images,
@@ -394,6 +417,8 @@ final class Runner
             hitlAllowlistPath: $agent->hitlAllowlistPath,
             images: $options->images,
             sandbox: $agent->sandbox,
+            allowedTools: $agent->allowedTools,
+            enableAskUser: $agent->enableAskUser,
         );
         yield from HaoCode::stream($prompt, $config);
     }
@@ -416,7 +441,7 @@ const executeWorker = (request, env) => new Promise((resolve, reject) => {
   child.stdin.end(`${JSON.stringify(request)}\n`);
 });
 
-const runWorker = async ({ maxTurns, environmentMaxTurns, contextWindow, hitlMode, hitlReviewModel, hitlAllowlistPath, images, sandbox, prompt, agent, sessionId, providerHeaders, providerModel, appendSystemPrompt } = {}) => {
+const runWorker = async ({ maxTurns, environmentMaxTurns, contextWindow, hitlMode, hitlReviewModel, hitlAllowlistPath, images, sandbox, prompt, agent, sessionId, providerHeaders, providerModel, appendSystemPrompt, allowCwdOverride, allowedTools } = {}) => {
   const temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'hao-work-worker-'));
   const autoloadPath = path.join(temporaryDirectory, 'autoload.php');
   await fs.writeFile(autoloadPath, fakeAutoload);
@@ -438,6 +463,7 @@ const runWorker = async ({ maxTurns, environmentMaxTurns, contextWindow, hitlMod
       ...(providerHeaders === undefined ? {} : { headers: providerHeaders }),
     },
     ...(maxTurns === undefined ? {} : { maxTurns }),
+    ...(allowedTools === undefined ? {} : { allowedTools }),
     ...(hitlMode === undefined ? {} : { hitlMode }),
     ...(hitlReviewModel === undefined ? {} : { hitlReviewModel }),
     ...(hitlAllowlistPath === undefined ? {} : { hitlAllowlistPath }),
@@ -446,6 +472,8 @@ const runWorker = async ({ maxTurns, environmentMaxTurns, contextWindow, hitlMod
     ...(agent === undefined ? {} : { agent }),
     ...(sessionId === undefined ? {} : { haocodeSessionId: sessionId }),
     ...(appendSystemPrompt === undefined ? {} : { appendSystemPrompt }),
+    // Always a boolean: the worker forwards it only when it is true.
+    allowCwdOverride: allowCwdOverride === true,
   };
 
   try {
@@ -520,6 +548,27 @@ test('passes hitlAllowlistPath through to the SDK config', async () => {
 
   const missing = await runWorker({ prompt: 'report hitl allowlist' });
   assert.deepEqual(JSON.parse(blank.at(-1)?.text), { hitlAllowlistPath: null });
+});
+
+test('gives a run with an empty tool list no tools at all', async () => {
+  const none = await runWorker({ prompt: 'report tools', allowedTools: [] });
+  assert.deepEqual(JSON.parse(none.at(-1)?.text), { allowedTools: [], enableAskUser: false });
+
+  const some = await runWorker({ prompt: 'report tools', allowedTools: ['Read'] });
+  assert.deepEqual(JSON.parse(some.at(-1)?.text), { allowedTools: ['Read'], enableAskUser: true });
+
+  const missing = await runWorker({ prompt: 'report tools' });
+  const reported = JSON.parse(missing.at(-1)?.text);
+  assert.equal(reported.enableAskUser, true);
+  assert.ok(reported.allowedTools.includes('Read'));
+});
+
+test('passes allowCwdOverride through to the SDK config on a resumed session', async () => {
+  const asked = await runWorker({ prompt: 'report cwd override', sessionId: 'session-1', allowCwdOverride: true });
+  assert.deepEqual(JSON.parse(asked.at(-1)?.text), { allowCwdOverride: true });
+
+  const missing = await runWorker({ prompt: 'report cwd override', sessionId: 'session-1' });
+  assert.deepEqual(JSON.parse(missing.at(-1)?.text), { allowCwdOverride: false });
 });
 
 test('passes image attachments through to the SDK config', async () => {

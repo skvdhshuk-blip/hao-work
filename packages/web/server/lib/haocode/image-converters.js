@@ -223,11 +223,10 @@ export const createImageConverters = ({
       if (!text) throw new Error('VLM response did not include a description.');
       return text;
     }
-    const response = await fetchVlm(endpointUrl(baseUrl, '/chat/completions', {
-      // The built-in OpenAI provider stores only the API origin. Custom OpenAI
-      // gateways may already end in /v1; endpointUrl avoids duplicating it.
-      apiVersion: providerType === 'openai' ? 'v1' : '',
-    }), {
+    // Every OpenAI-compatible provider type reaches /v1/chat/completions in
+    // the SDK, whether the stored base URL is the API origin or already ends
+    // in /v1; endpointUrl appends the segment only when it is missing.
+    const response = await fetchVlm(endpointUrl(baseUrl, '/chat/completions', { apiVersion: 'v1' }), {
       method: 'POST',
       headers: {
         'content-type': 'application/json',

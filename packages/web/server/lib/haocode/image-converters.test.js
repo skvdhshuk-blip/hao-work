@@ -54,25 +54,30 @@ test('OpenAI URLs that already include v1 are not duplicated', async () => {
   expect(requestedUrl).toBe('https://gateway.example/openai/v1/chat/completions');
 });
 
-test('OpenAI-compatible provider roots are preserved', async () => {
-  let requestedUrl = '';
+test('OpenAI-compatible provider roots get exactly one v1 segment', async () => {
+  const requestedUrls = [];
   const converters = createImageConverters({
     dataDir,
     fetchImpl: async (url) => {
-      requestedUrl = String(url);
+      requestedUrls.push(String(url));
       return jsonResponse({ choices: [{ message: { content: [{ type: 'text', text: '描述' }] } }] });
     },
   });
 
-  const text = await converters.vlm(dataUri, {
-    apiKey: 'secret',
-    baseUrl: 'https://api.deepseek.com',
-    providerType: 'openai_chat',
-    model: 'deepseek-chat',
-  });
+  for (const baseUrl of ['https://api.deepseek.com', 'https://gateway.example/openai/v1/']) {
+    const text = await converters.vlm(dataUri, {
+      apiKey: 'secret',
+      baseUrl,
+      providerType: 'openai_chat',
+      model: 'deepseek-chat',
+    });
+    expect(text).toBe('描述');
+  }
 
-  expect(text).toBe('描述');
-  expect(requestedUrl).toBe('https://api.deepseek.com/chat/completions');
+  expect(requestedUrls).toEqual([
+    'https://api.deepseek.com/v1/chat/completions',
+    'https://gateway.example/openai/v1/chat/completions',
+  ]);
 });
 
 test('Anthropic URLs use exactly one v1 segment', async () => {

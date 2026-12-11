@@ -11,6 +11,7 @@ const EMPTY_STATE = Object.freeze({
   questions: [],
   todos: {},
   interrupts: {},
+  heldRuns: {},
   autoDecisions: {},
   providers: {},
   customProviders: {},
@@ -20,6 +21,12 @@ const EMPTY_STATE = Object.freeze({
 const cloneJson = (value) => JSON.parse(JSON.stringify(value));
 const cloneEmptyState = () => cloneJson(EMPTY_STATE);
 const isRecord = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+// One session's waiting runs are a list. A value that is not a list came from
+// a hand-edited or damaged file and holds no run the queue could take.
+const normalizeHeldRuns = (value) => (isRecord(value)
+  ? Object.fromEntries(Object.entries(value).filter(([, runs]) => Array.isArray(runs)))
+  : {});
 
 const normalizeState = (decoded) => ({
   // Preserve unrecognized v1 fields so a newer build can add optional state
@@ -33,6 +40,7 @@ const normalizeState = (decoded) => ({
   questions: Array.isArray(decoded.questions) ? decoded.questions : [],
   todos: isRecord(decoded.todos) ? decoded.todos : {},
   interrupts: isRecord(decoded.interrupts) ? decoded.interrupts : {},
+  heldRuns: normalizeHeldRuns(decoded.heldRuns),
   autoDecisions: isRecord(decoded.autoDecisions) ? decoded.autoDecisions : {},
   providers: isRecord(decoded.providers) ? decoded.providers : {},
   customProviders: isRecord(decoded.customProviders) ? decoded.customProviders : {},

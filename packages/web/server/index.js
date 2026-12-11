@@ -92,7 +92,7 @@ import { resolveOpenCodeUpgradeCapability } from './lib/opencode/upgrade-capabil
 import { createBootstrapRuntime } from './lib/opencode/bootstrap-runtime.js';
 import { createSessionRuntime } from './lib/opencode/session-runtime.js';
 import { configureOpenCodeRuntimeProviders, resetOpenCodeRuntimeProviders } from './lib/small-model/client.js';
-import { configureOpenCodeCredentials, openCodeCredentialSource } from './lib/opencode/auth.js';
+import { configureOpenCodeCredentials } from './lib/opencode/auth.js';
 import { configureProjectStartCommandSource, openCodeProjectStartCommandSource } from './lib/opencode/project-start-command.js';
 import { createOpenCodeWatcherRuntime } from './lib/opencode/watcher.js';
 import { createTurnStartReader } from './lib/opencode/turn-start.js';
@@ -2020,14 +2020,9 @@ const openCodeLifecycleRuntime = createOpenCodeLifecycleRuntime({
 });
 
 // Quota lookups, voice keys and routing read provider credentials from the
-// running OpenCode (`GET /api/credential`), plus the values of the variables a
-// managed OpenCode takes keys from, read from the environment it was given.
-configureOpenCodeCredentials(openCodeCredentialSource({
-  buildOpenCodeUrl,
-  getOpenCodeAuthHeaders,
-  getLaunchEnvironment: () => openCodeLifecycleRuntime.getManagedOpenCodeProcessEnv(),
-  getDefaultDirectory: () => openCodeLifecycleRuntime.getDefaultOpenCodeDirectory(),
-}));
+// engine's own state, in-process: HaoCode keeps them per provider and has no
+// `GET /api/credential` to ask.
+configureOpenCodeCredentials(haoCodeCompatibilityRuntime.credentials);
 // A new worktree runs the start command OpenCode keeps on the project record.
 configureProjectStartCommandSource(openCodeProjectStartCommandSource({ buildOpenCodeUrl, getOpenCodeAuthHeaders }));
 

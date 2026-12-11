@@ -9,7 +9,7 @@ import { opencodeClient } from '@/lib/opencode/client';
 import { I18nProvider } from '@/lib/i18n';
 import { SyncProvider } from '@/sync/sync-context';
 import { getSyncChildStores } from '@/sync/sync-refs';
-import { RevertedMessagesStrip } from './RevertedMessagesStrip';
+let RevertedMessagesStrip: typeof import('./RevertedMessagesStrip').RevertedMessagesStrip;
 
 const directory = '/repo';
 const sessionId = 'session-1';
@@ -55,19 +55,28 @@ describe('RevertedMessagesStrip', () => {
     if (!result) throw new Error('Expected mounted directory store');
     return result;
   };
-  const stage = (reverted: string[]) => act(async () => {
+  const stage = (reverted: string[], metadata?: Session['metadata']) => act(async () => {
     const messages = [user('u0', 1), assistant('a0', 2), ...reverted.flatMap((value, index) => [user(`u${index + 1}`, 10 + index * 2), assistant(`a${index + 1}`, 11 + index * 2)])];
     store().setState({
-      session: [{ ...session, revert: reverted.length ? { messageID: 'u1' } : undefined }],
+      session: [{ ...session, metadata, revert: reverted.length ? { messageID: 'u1' } : undefined }],
       message: { [sessionId]: messages },
       part: Object.fromEntries(reverted.map((value, index) => [`u${index + 1}`, [text(`p${index + 1}`, `u${index + 1}`, value)]])),
     });
   });
   const buttons = () => [...dom.container.querySelectorAll('button')];
   const button = (label: string) => buttons().find((item) => item.textContent === label);
+  // Focus opens a tooltip at once, so the label reads without a hover delay.
+  const restoreTooltip = async (label: string) => {
+    await act(async () => button(label)?.focus());
+    return document.querySelector('[data-slot="tooltip-content"]')?.textContent ?? null;
+  };
 
   beforeEach(async () => {
     dom = installDom();
+    // Imported after the DOM exists. The tooltip library reads the browser it
+    // runs in once, at module load; loaded before the DOM is installed, its
+    // popups never open and the tooltip cases below would read nothing.
+    ({ RevertedMessagesStrip } = await import('./RevertedMessagesStrip'));
     root = createRoot(dom.container);
     await act(async () => root.render(
       <SyncProvider sdk={sdk} directory={directory}>
@@ -136,5 +145,27 @@ describe('RevertedMessagesStrip', () => {
     expect(dom.container.textContent).toContain('Quoted from an earlier message: the earlier answer');
     expect(dom.container.textContent).not.toContain('No text content');
     expect(dom.container.querySelector('[aria-expanded]')).toBeNull();
+  });
+
+  // HaoCode stages the revert without snapshots of the working tree, so its
+  // Restore brings the messages back alone and the tooltip leaves files out.
+  test('the Restore tooltip names the file changes for an engine that rolls them back', async () => {
+    await stage(['Try the other approach']);
+    expect(await restoreTooltip('Restore')).toBe('Bring back the message and its file changes');
+  });
+
+  test('the Restore all tooltip names the file changes for an engine that rolls them back', async () => {
+    await stage(['First', 'Second']);
+    expect(await restoreTooltip('Restore all')).toBe('Bring back the messages and their file changes');
+  });
+
+  test('under HaoCode the Restore tooltip offers the message alone', async () => {
+    await stage(['Try the other approach'], { _fe_agentEngine: 'haocode' });
+    expect(await restoreTooltip('Restore')).toBe('Bring back the message');
+  });
+
+  test('under HaoCode the Restore all tooltip offers the messages alone', async () => {
+    await stage(['First', 'Second'], { _fe_agentEngine: 'haocode' });
+    expect(await restoreTooltip('Restore all')).toBe('Bring back the messages');
   });
 });

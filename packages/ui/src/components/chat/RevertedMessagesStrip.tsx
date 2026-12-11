@@ -8,7 +8,7 @@ import { useI18n } from '@/lib/i18n';
 import { useSourceControlDescriptorOf, type SourceControlDescriptorOf } from '@/lib/source-control/providers/registry';
 import { clearStagedRevert } from '@/sync/session-actions';
 import { attachmentBasename } from '@/lib/attachmentIdentity';
-import { useDirectorySync } from '@/sync/sync-context';
+import { useDirectorySync, useSession } from '@/sync/sync-context';
 import { readSubagentRun } from '@/lib/opencode/subagent-run';
 import { attachSyntheticContext } from './lib/attachSyntheticContext';
 import { getPromptPreviewText } from './lib/messagePreview';
@@ -47,9 +47,11 @@ interface RevertedMessagesStripProps {
  * A staged revert, as a top row of the composer. OpenCode v2 stages a revert:
  * the messages after the revert point are hidden and the agent's file changes
  * from those turns are rolled back. The next message drops them for good
- * (OpenCode commits the revert before admitting it), so the only decision left
- * here is Restore, which puts the messages and the files back. One reverted
- * message is its own row; several collapse into a count that expands in place.
+ * (the server commits the revert before admitting it), so the only decision
+ * left here is Restore, which puts the messages and the files back. HaoCode
+ * keeps no file snapshots, so under it Restore brings back the messages alone
+ * and the tooltip says so. One reverted message is its own row; several
+ * collapse into a count that expands in place.
  */
 export const RevertedMessagesStrip: React.FC<RevertedMessagesStripProps> = React.memo(({ sessionId, directory }) => {
     const { t } = useI18n();
@@ -68,6 +70,11 @@ export const RevertedMessagesStrip: React.FC<RevertedMessagesStripProps> = React
         directory,
     );
     const noTextContent = t('chat.revertPopover.noTextContent');
+    // HaoCode stages the revert without snapshots of the working tree, so its
+    // Restore has only the messages to bring back. The marker travels on the
+    // session record; a session that carries none is read as OpenCode.
+    const session = useSession(sessionId ?? '', directory);
+    const haoCodeEngine = session?.metadata?._fe_agentEngine === 'haocode';
     const items = React.useMemo(() => {
         // Attached context arrives as synthetic messages around its prompt;
         // folding it back on gives a quote-only prompt its label, and drops
@@ -95,6 +102,10 @@ export const RevertedMessagesStrip: React.FC<RevertedMessagesStripProps> = React
         }
     };
 
+    const restoreTooltipKey = items.length === 1
+        ? (haoCodeEngine ? 'contextTooltips.chat.restoreOneNoFiles' : 'contextTooltips.chat.restoreOne')
+        : (haoCodeEngine ? 'contextTooltips.chat.restoreAllNoFiles' : 'contextTooltips.chat.restoreAll');
+
     const restoreButton = (
         <Tooltip>
             <TooltipTrigger asChild>
@@ -113,7 +124,7 @@ export const RevertedMessagesStrip: React.FC<RevertedMessagesStripProps> = React
                     </Button>
                 </span>
             </TooltipTrigger>
-            <TooltipContent side="top" sideOffset={6}>{t(items.length === 1 ? 'contextTooltips.chat.restoreOne' : 'contextTooltips.chat.restoreAll')}</TooltipContent>
+            <TooltipContent side="top" sideOffset={6}>{t(restoreTooltipKey)}</TooltipContent>
         </Tooltip>
     );
 

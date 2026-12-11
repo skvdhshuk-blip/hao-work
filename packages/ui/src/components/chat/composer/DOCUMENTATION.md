@@ -228,10 +228,12 @@ so the row and the sidebar line do not vanish while nothing changed.
 `RevertedMessagesStrip` lists the user messages a staged revert hides (see
 "Committing a revert" in `sync/DOCUMENTATION.md`). Its one action is Restore,
 which clears the revert and puts the messages and the agent's file changes
-back. Committing needs no button: the next prompt or compaction commits it on
-the server. One message is its own row; several collapse into a count with
-Restore on the header and a read-only list that expands in place, collapsed
-again for a new revert point.
+back. HaoCode stages a revert without snapshots of the working tree, so there
+Restore brings the messages back alone and the tooltip names no files; the
+tooltip reads the engine marker on the session record. Committing needs no
+button: the next prompt or compaction commits it on the server. One message is
+its own row; several collapse into a count with Restore on the header and a
+read-only list that expands in place, collapsed again for a new revert point.
 
 `QueuedMessagesStrip` shows one queued message as its own row with edit, send
 and remove. Several collapse into a count that expands in place into a list

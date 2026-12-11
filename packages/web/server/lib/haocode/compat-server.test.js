@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 
 import { createHaoCodeCompatibilityServer } from './compat-server.js';
 import { createImageConverters } from './image-converters.js';
+import { ENTERPRISE_MODE_ERROR } from '../enterprise-mode.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -18,17 +19,22 @@ afterEach(async () => {
   while (temporaryDirectories.length) await fs.rm(temporaryDirectories.pop(), { recursive: true, force: true });
 });
 
-const createRuntime = async ({
-  modelsMetadataLoader = async () => ({
-    metadata: {
-      deepseek: {
-        id: 'deepseek',
-        models: {
-          'deepseek-v4-flash': { limit: { context: 1_000_000, output: 384_000 } },
-        },
+// A run reads the models.dev catalog for its provider limits. The suite serves
+// its own catalog so no run waits on the network, including the runs a
+// restarted runtime starts.
+const fixtureModelsMetadata = async () => ({
+  metadata: {
+    deepseek: {
+      id: 'deepseek',
+      models: {
+        'deepseek-v4-flash': { limit: { context: 1_000_000, output: 384_000 } },
       },
     },
-  }),
+  },
+});
+
+const createRuntime = async ({
+  modelsMetadataLoader = fixtureModelsMetadata,
   ...serverOptions
 } = {}) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'hao-work-compat-'));
@@ -47,12 +53,72 @@ const request = JSON.parse(body);
 const emit = (value) => process.stdout.write(JSON.stringify(value) + '\\n');
 if (request.action === 'resume_interrupt') {
   const decision = request.decisions?.[0] ?? {};
-  const text = decision.type === 'reject' ? 'rejected' : decision.type === 'respond' ? 'answered' : 'continued';
+  const cancelled = decision.type === 'reject' || decision.response?.status === 'cancelled';
+  const text = cancelled ? 'rejected' : decision.type === 'respond' ? 'answered' : 'continued';
   const echoed = request.interruptId === 'int_probe'
     ? JSON.stringify({ hitlAllowlistPath: request.hitlAllowlistPath ?? null })
     : text;
-  emit({ type: 'text', text: echoed });
-  emit({ type: 'result', text: echoed, sessionId: request.haocodeSessionId, usage: { input_tokens: 2, output_tokens: 1 }, cost: 0.001 });
+  // The engine revalidates an AskUserQuestion answer against the action's own
+  // input and fails the resumed run when a rule breaks; the same rules run here.
+  const questions = request.interruptId === 'int_question'
+    ? [{ type: 'multiple_choice', options: ['Yes', 'No'], multiple: false }]
+    : request.interruptId === 'int_question_multi'
+      ? [{ type: 'multiple_choice', options: ['A', 'B'], multiple: true }]
+      : null;
+  let invalid = null;
+  if (questions && decision.type === 'respond' && !cancelled) {
+    const answers = decision.response?.answers;
+    if (!Array.isArray(answers) || answers.length !== questions.length) {
+      invalid = 'AskUserQuestion response must contain exactly one answer entry per question.';
+    }
+    for (let index = 0; index < questions.length && !invalid; index += 1) {
+      const question = questions[index];
+      const answer = answers[index] ?? null;
+      if (answer === null || answer === '') continue;
+      const values = question.multiple ? answer : [answer];
+      if (!Array.isArray(values)) invalid = 'Question ' + index + ' answer has an invalid shape.';
+      else if (values.some((value) => !question.options.includes(value))) invalid = 'Question ' + index + ' answer is not one of the allowed options.';
+    }
+  }
+  if (invalid) {
+    emit({ type: 'error', error: invalid });
+  } else {
+    emit({ type: 'text', text: echoed });
+    emit({ type: 'result', text: echoed, sessionId: request.haocodeSessionId, usage: { input_tokens: 2, output_tokens: 1 }, cost: 0.001 });
+  }
+} else if (request.action === 'compact') {
+  // The summary request carries the transcript, so a marker the user typed
+  // decides how this summary run behaves.
+  const prompt = String(request.prompt ?? '');
+  if (prompt.includes('compact-fail')) {
+    emit({ type: 'text', text: 'partial ' });
+    emit({ type: 'error', error: 'summarizer failed' });
+  } else if (prompt.includes('compact-empty')) {
+    emit({ type: 'result', text: '', sessionId: 'hao_compact', usage: { input_tokens: 4, output_tokens: 0 }, cost: 0 });
+  } else if (prompt.includes('compact-wait')) {
+    emit({ type: 'text', text: 'partial ' });
+    setInterval(() => {}, 1000);
+  } else if (prompt.includes('compact-slow')) {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    emit({ type: 'text', text: 'slow summary' });
+    emit({ type: 'result', text: 'slow summary', sessionId: 'hao_compact', usage: { input_tokens: 9, output_tokens: 2 }, cost: 0.0003 });
+  } else if (prompt.includes('compact-probe')) {
+    const text = JSON.stringify({
+      prompt,
+      allowedTools: request.allowedTools ?? null,
+      maxTurns: request.maxTurns ?? null,
+      hitlMode: request.hitlMode ?? null,
+      haocodeSessionId: request.haocodeSessionId ?? null,
+      mcpSettingsPath: request.mcpSettingsPath ?? null,
+      maxTokens: request.provider?.maxTokens ?? null,
+      model: request.provider?.model ?? null,
+    });
+    emit({ type: 'result', text, sessionId: 'hao_compact', usage: { input_tokens: 9, output_tokens: 2 }, cost: 0.0003 });
+  } else {
+    emit({ type: 'text', text: 'Summary ' });
+    emit({ type: 'text', text: 'text.' });
+    emit({ type: 'result', text: 'Summary text.', sessionId: 'hao_compact', usage: { input_tokens: 11, output_tokens: 3 }, cost: 0.0005 });
+  }
 } else if (request.prompt === 'interrupt') {
   emit({ type: 'interrupt', interrupt: { id: 'int_1', session_id: 'hao_1', actions: [{ id: 'act_1', tool_name: 'Bash', input: { command: 'pwd' }, description: 'Run pwd', allowed_decisions: ['approve', 'reject'] }], created_at: new Date().toISOString() } });
 } else if (request.prompt === 'interrupt-probe') {
@@ -61,7 +127,9 @@ if (request.action === 'resume_interrupt') {
   const command = request.prompt.slice('interrupt-cmd:'.length);
   emit({ type: 'interrupt', interrupt: { id: 'int_cmd', session_id: 'hao_cmd', actions: [{ id: 'act_cmd', tool_name: 'Bash', input: { command }, description: 'Run command', allowed_decisions: ['approve', 'reject'] }], created_at: new Date().toISOString() } });
 } else if (request.prompt === 'question') {
-  emit({ type: 'interrupt', interrupt: { id: 'int_question', session_id: 'hao_question', actions: [{ id: 'act_question', tool_name: 'AskUserQuestion', input: { questions: [{ question: 'Continue?', header: 'Choice', options: [{ label: 'Yes', description: 'Continue' }] }] }, description: 'Ask the user', allowed_decisions: ['respond'] }], created_at: new Date().toISOString() } });
+  emit({ type: 'interrupt', interrupt: { id: 'int_question', session_id: 'hao_question', actions: [{ id: 'act_question', tool_name: 'AskUserQuestion', input: { questions: [{ question: 'Continue?', type: 'multiple_choice', options: ['Yes', 'No'], multiple: false }] }, description: 'Ask the user', allowed_decisions: ['respond'] }], created_at: new Date().toISOString() } });
+} else if (request.prompt === 'question-multi') {
+  emit({ type: 'interrupt', interrupt: { id: 'int_question_multi', session_id: 'hao_question_multi', actions: [{ id: 'act_question_multi', tool_name: 'AskUserQuestion', input: { questions: [{ question: 'Pick some', type: 'multiple_choice', options: ['A', 'B'], multiple: true }] }, description: 'Ask the user', allowed_decisions: ['respond'] }], created_at: new Date().toISOString() } });
 } else if (request.prompt === 'multi-interrupt') {
   emit({ type: 'interrupt', interrupt: { id: 'int_2', session_id: 'hao_2', actions: [
     { id: 'act_1', tool_name: 'Bash', input: { command: 'pwd' }, description: 'Run pwd', allowed_decisions: ['approve', 'reject'] },
@@ -87,6 +155,10 @@ if (request.action === 'resume_interrupt') {
   const text = JSON.stringify({ appendSystemPrompt: request.appendSystemPrompt ?? null, agent: request.agent ?? null, mcpSettingsPath: request.mcpSettingsPath, allowedTools: request.allowedTools, hitlAllowlistPath: request.hitlAllowlistPath ?? null });
   emit({ type: 'text', text });
   emit({ type: 'result', text, sessionId: 'hao_config', usage: {}, cost: 0 });
+} else if (request.prompt.startsWith('request-cwd')) {
+  const text = JSON.stringify({ cwd: request.cwd ?? null, allowCwdOverride: request.allowCwdOverride ?? null });
+  emit({ type: 'text', text });
+  emit({ type: 'result', text, sessionId: 'hao_cwd', usage: {}, cost: 0 });
 } else if (request.prompt === 'hitl-config') {
   const text = JSON.stringify({ hitlMode: request.hitlMode ?? null, hitlReviewModel: request.hitlReviewModel ?? null });
   emit({ type: 'text', text });
@@ -128,6 +200,13 @@ if (request.action === 'resume_interrupt') {
   const text = JSON.stringify({ prompt: request.prompt ?? null, images: request.images ?? null });
   emit({ type: 'text', text });
   emit({ type: 'result', text, sessionId: 'hao_images_probe', usage: {}, cost: 0 });
+} else if (typeof request.prompt === 'string' && request.prompt.endsWith('echo-prompt')) {
+  emit({ type: 'text', text: request.prompt });
+  emit({ type: 'result', text: request.prompt, sessionId: 'hao_echo', usage: {}, cost: 0 });
+} else if (request.prompt === 'provider-base-probe') {
+  const text = JSON.stringify({ baseUrl: request.provider?.baseUrl ?? null });
+  emit({ type: 'text', text });
+  emit({ type: 'result', text, sessionId: 'hao_provider_base', usage: {}, cost: 0 });
 } else if (request.prompt === 'hold-for-steer') {
   const fs = await import('node:fs');
   const deadline = Date.now() + 2000;
@@ -204,6 +283,26 @@ const waitFor = async (callback, timeoutMs = 3000) => {
   throw new Error('Timed out waiting for compatibility runtime state.');
 };
 
+const stoppedTurns = (baseUrl, sessionId) => fetch(`${baseUrl}/session/${sessionId}/message`)
+  .then((item) => item.json())
+  .then((records) => records.filter((record) => record.info.role === 'assistant' && record.info.finish === 'stop'));
+
+// One finished turn whose user text carries the marker that decides how the
+// fake worker answers.
+const finishedTurn = async (runtime, sessionId, text) => {
+  const before = (await stoppedTurns(runtime.baseUrl, sessionId)).length;
+  expect((await prompt(runtime.baseUrl, runtime.project, sessionId, text)).status).toBe(200);
+  await waitFor(async () => (await stoppedTurns(runtime.baseUrl, sessionId)).length > before);
+  // A run leaves the session a moment after its answer is stored, and a
+  // request that needs a free session is refused as busy before that.
+  await waitFor(async () => !(await runtime.runtime.store.getStatus())[sessionId]);
+};
+
+const textOf = (record) => record.parts
+  .filter((part) => part.type === 'text')
+  .map((part) => part.text)
+  .join('');
+
 const readSseEvent = async (response, type, timeoutMs = 5000) => {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -263,6 +362,76 @@ const alwaysAllowRules = async (runtime, session, command) => {
   expect(allowlist.version).toBe(2);
   return allowlist.rules;
 };
+
+const jsonResponse = (payload, status = 200) => new Response(JSON.stringify(payload), {
+  status,
+  headers: { 'Content-Type': 'application/json' },
+});
+
+// Fake fetch injected into the compatibility server for OAuth token
+// endpoints; records every call so tests can assert the request shape.
+const createFetchStub = (handler) => {
+  const calls = [];
+  const fetchStub = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    return handler(String(url), init);
+  };
+  fetchStub.calls = calls;
+  fetchStub.formCalls = () => calls.map((call) => ({
+    url: call.url,
+    params: Object.fromEntries(new URLSearchParams(call.init.body)),
+  }));
+  return fetchStub;
+};
+
+const openStream = (runtime) => fetch(`${runtime.baseUrl}/api/event?directory=${encodeURIComponent(runtime.project)}`);
+
+const v2 = (runtime, path, init = {}) => fetch(`${runtime.baseUrl}/api${path}`, {
+  ...init,
+  headers: {
+    'Content-Type': 'application/json',
+    'x-opencode-directory': encodeURIComponent(runtime.project),
+    ...(init.headers ?? {}),
+  },
+});
+
+// Collect frames from one stream until `stop` is satisfied. The reader is
+// cancelled on the way out, so a flow that spans several requests starts
+// this before the first one and awaits it at the end.
+const readSseEvents = async (response, stop, timeoutMs = 8000) => {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const frames = [];
+  let buffer = '';
+  const deadline = Date.now() + timeoutMs;
+  try {
+    while (Date.now() < deadline) {
+      const read = await Promise.race([
+        reader.read(),
+        new Promise((resolve) => setTimeout(() => resolve(null), Math.max(1, deadline - Date.now()))),
+      ]);
+      if (read === null || read.done) break;
+      buffer += decoder.decode(read.value, { stream: true });
+      const chunks = buffer.split('\n\n');
+      buffer = chunks.pop() ?? '';
+      for (const chunk of chunks) {
+        const dataLine = chunk.split('\n').find((line) => line.startsWith('data: '));
+        if (!dataLine) continue;
+        frames.push(JSON.parse(dataLine.slice(6)));
+        if (stop(frames)) return frames;
+      }
+    }
+    return frames;
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+};
+
+const ofType = (frames, type) => frames.filter((frame) => frame.type === type);
+const endedTexts = (frames) => ofType(frames, 'session.text.ended').map((frame) => frame.data.text);
+// A run that paused for a human decision ends as succeeded, and so does the
+// run that resumes it: both have to be over for the frames to be complete.
+const resumedRunEnded = (frames) => ofType(frames, 'session.execution.succeeded').length >= 2;
 
 describe('HaoCode compatibility server', () => {
   test('loads project agents, commands, and MCP into HaoCode runs', async () => {
@@ -536,7 +705,7 @@ describe('HaoCode compatibility server', () => {
     const reply = await fetch(`${runtime.baseUrl}/question/${question.id}/reply`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ answers: [['Yes']] }),
+      body: JSON.stringify({ answers: ['Yes'] }),
     });
     expect(reply.status).toBe(200);
     await waitFor(async () => {
@@ -579,6 +748,165 @@ describe('HaoCode compatibility server', () => {
     expect(records.filter((record) => record.parts.some((part) => part.text === 'continued'))).toHaveLength(1);
   });
 
+  test('runs a prompt that arrived during a pending permission after the resumed run', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    const assistantTurns = async () => (await fetch(`${runtime.baseUrl}/session/${session.id}/message`).then((item) => item.json()))
+      .filter((record) => record.info.role === 'assistant');
+
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'interrupt')).status).toBe(200);
+    const permission = await waitFor(async () => (await fetch(`${runtime.baseUrl}/permission`).then((item) => item.json()))[0] ?? null);
+
+    // The message queue sends a queued prompt the moment a session reads idle,
+    // and a pause reads idle: one worker serves the session, so this prompt
+    // has to wait for the decision and the run that answers it.
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'later')).status).toBe(200);
+    expect(await assistantTurns()).toHaveLength(1);
+
+    const reply = await fetch(`${runtime.baseUrl}/permission/${permission.id}/reply`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reply: 'once' }),
+    });
+    expect(await reply.json()).toBe(true);
+
+    const turns = await waitFor(async () => {
+      const records = await assistantTurns();
+      return records.length === 3 && records.every((record) => record.info.finish) ? records : null;
+    }, 5000);
+    const textOf = (record) => record.parts.filter((part) => part.type === 'text').map((part) => part.text).join('');
+    // The decision belongs to the turn that raised it, so its resumed run goes first.
+    expect(turns.map(textOf)).toEqual(['', 'continued', 'hello world']);
+    expect(turns.map((record) => record.info.parentID)).toEqual(['msg_user_interrupt', 'msg_user_interrupt', 'msg_user_later']);
+  });
+
+  test('runs two prompts that arrived during a pending permission in the order they arrived', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    const assistantTurns = async () => (await fetch(`${runtime.baseUrl}/session/${session.id}/message`).then((item) => item.json()))
+      .filter((record) => record.info.role === 'assistant');
+
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'interrupt')).status).toBe(200);
+    const permission = await waitFor(async () => (await fetch(`${runtime.baseUrl}/permission`).then((item) => item.json()))[0] ?? null);
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'first')).status).toBe(200);
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'second')).status).toBe(200);
+    expect(await assistantTurns()).toHaveLength(1);
+
+    const reply = await fetch(`${runtime.baseUrl}/permission/${permission.id}/reply`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reply: 'once' }),
+    });
+    expect(await reply.json()).toBe(true);
+
+    const turns = await waitFor(async () => {
+      const records = await assistantTurns();
+      return records.length === 4 && records.every((record) => record.info.finish) ? records : null;
+    }, 5000);
+    expect(turns.map((record) => record.info.parentID)).toEqual([
+      'msg_user_interrupt',
+      'msg_user_interrupt',
+      'msg_user_first',
+      'msg_user_second',
+    ]);
+  });
+
+  test('cancels a pending permission on abort and runs the prompt that waited behind it', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    const assistantTurns = async () => (await fetch(`${runtime.baseUrl}/session/${session.id}/message`).then((item) => item.json()))
+      .filter((record) => record.info.role === 'assistant');
+
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'interrupt')).status).toBe(200);
+    const permission = await waitFor(async () => (await fetch(`${runtime.baseUrl}/permission`).then((item) => item.json()))[0] ?? null);
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'later')).status).toBe(200);
+    expect(await assistantTurns()).toHaveLength(1);
+
+    // The worker that raised the permission is already gone, so stopping the
+    // turn cancels what it asked for instead of leaving it open forever.
+    const sseResponse = await fetch(`${runtime.baseUrl}/api/event?directory=${encodeURIComponent(runtime.project)}`);
+    const aborted = await fetch(`${runtime.baseUrl}/session/${session.id}/abort`, { method: 'POST' });
+    expect(await aborted.json()).toBe(true);
+    expect(await fetch(`${runtime.baseUrl}/permission`).then((item) => item.json())).toEqual([]);
+    const replied = await readSseEvent(sseResponse, 'permission.replied');
+    expect(replied?.data).toMatchObject({ sessionID: session.id, requestID: permission.id, reply: 'reject' });
+
+    const turns = await waitFor(async () => {
+      const records = await assistantTurns();
+      return records.length === 2 && records.every((record) => record.info.finish) ? records : null;
+    }, 5000);
+    const textOf = (record) => record.parts.filter((part) => part.type === 'text').map((part) => part.text).join('');
+    expect(turns.map(textOf)).toEqual(['', 'hello world']);
+    expect(turns.map((record) => record.info.parentID)).toEqual(['msg_user_interrupt', 'msg_user_later']);
+    // Nothing resumes the cancelled turn.
+    expect(await runtime.runtime.store.read((state) => Object.keys(state.interrupts))).toEqual([]);
+  });
+
+  test('cancels a pending form on interrupt and runs the prompt that waited behind it', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    const forms = async () => (await fetch(`${runtime.baseUrl}/session/${session.id}/form`).then((item) => item.json())).data;
+    const assistantTurns = async () => (await fetch(`${runtime.baseUrl}/session/${session.id}/message`).then((item) => item.json()))
+      .filter((record) => record.info.role === 'assistant');
+
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'question')).status).toBe(200);
+    const form = await waitFor(async () => (await forms())[0] ?? null);
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'later')).status).toBe(200);
+
+    const sseResponse = await fetch(`${runtime.baseUrl}/api/event?directory=${encodeURIComponent(runtime.project)}`);
+    const interrupted = await fetch(`${runtime.baseUrl}/session/${session.id}/interrupt`, { method: 'POST' });
+    // The worker that asked the question has already exited.
+    expect(await interrupted.json()).toEqual({ interrupted: false });
+    const cancelled = await readSseEvent(sseResponse, 'form.cancelled');
+    expect(cancelled?.data).toMatchObject({ sessionID: session.id, id: form.id });
+    expect(await forms()).toEqual([]);
+
+    const turns = await waitFor(async () => {
+      const records = await assistantTurns();
+      return records.length === 2 && records.every((record) => record.info.finish) ? records : null;
+    }, 5000);
+    const textOf = (record) => record.parts.filter((part) => part.type === 'text').map((part) => part.text).join('');
+    expect(turns.map(textOf)).toEqual(['', 'hello world']);
+  });
+
+  test('leaves held runs queued when the server stops', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    const statePath = path.join(runtime.dataDir, 'haocode', 'runtime-state.json');
+    const readState = async () => JSON.parse(await fs.readFile(statePath, 'utf8'));
+    const assistantTurns = (state) => state.messages[session.id].filter((record) => record.info.role === 'assistant');
+
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'interrupt')).status).toBe(200);
+    const permission = await waitFor(async () => (await fetch(`${runtime.baseUrl}/permission`).then((item) => item.json()))[0] ?? null);
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'later')).status).toBe(200);
+    await waitFor(async () => (await readState()).heldRuns?.[session.id]?.length === 1);
+
+    const reply = await fetch(`${runtime.baseUrl}/permission/${permission.id}/reply`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reply: 'once' }),
+    });
+    expect(await reply.json()).toBe(true);
+    await runtime.runtime.stop();
+    runtimes.splice(runtimes.indexOf(runtime.runtime), 1);
+
+    // Whatever the reply had started by now stops with the server, and the
+    // prompt that waited behind it stays queued for the next start.
+    expect(runtime.runtime.supervisor.isRunning(session.id)).toBe(false);
+    const held = (await readState()).heldRuns[session.id];
+    expect(held.at(-1).request.prompt).toBe('later');
+    const turns = assistantTurns(await readState()).length;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(runtime.runtime.supervisor.isRunning(session.id)).toBe(false);
+    expect((await readState()).heldRuns[session.id]).toEqual(held);
+    expect(assistantTurns(await readState())).toHaveLength(turns);
+  });
+
   test('aborts an active worker and returns the session to idle', async () => {
     const runtime = await createRuntime();
     await configureDeepSeek(runtime.baseUrl);
@@ -589,7 +917,12 @@ describe('HaoCode compatibility server', () => {
     const aborted = await fetch(`${runtime.baseUrl}/session/${session.id}/abort`, { method: 'POST' });
     expect(await aborted.json()).toBe(true);
     await waitFor(async () => !runtime.runtime.supervisor.isRunning(session.id));
-    const statuses = await fetch(`${runtime.baseUrl}/session/status`).then((item) => item.json());
+    // The worker is gone before the run records its idle status, so the status
+    // is read until it clears.
+    const statuses = await waitFor(async () => {
+      const current = await fetch(`${runtime.baseUrl}/session/status`).then((item) => item.json());
+      return current[session.id] ? null : current;
+    });
     expect(statuses[session.id]).toBeUndefined();
   });
 
@@ -629,6 +962,7 @@ describe('HaoCode compatibility server', () => {
       dataDir: fixture.dataDir,
       logger: { log() {}, error() {} },
       workerOptions: { phpBinary: process.execPath, phpArgs: [], workerPath: fixture.worker },
+      modelsMetadataLoader: fixtureModelsMetadata,
     });
     await restarted.start();
     runtimes.push(restarted);
@@ -637,6 +971,93 @@ describe('HaoCode compatibility server', () => {
     const messages = await fetch(`${baseUrl}/session/${session.id}/message`).then((item) => item.json());
     expect(restored.id).toBe(session.id);
     expect(messages.some((record) => record.parts.filter((part) => part.type === 'text').map((part) => part.text).join('') === 'hello world')).toBe(true);
+  });
+
+  test('starts a run the previous process held once its decision is gone', async () => {
+    const fixture = await createRuntime();
+    await configureDeepSeek(fixture.baseUrl);
+    const session = await createSession(fixture);
+    const statePath = path.join(fixture.dataDir, 'haocode', 'runtime-state.json');
+    const readState = async () => JSON.parse(await fs.readFile(statePath, 'utf8'));
+
+    expect((await prompt(fixture.baseUrl, fixture.project, session.id, 'interrupt')).status).toBe(200);
+    await waitFor(async () => (await fetch(`${fixture.baseUrl}/permission`).then((item) => item.json()))[0] ?? null);
+    expect((await prompt(fixture.baseUrl, fixture.project, session.id, 'later')).status).toBe(200);
+    await waitFor(async () => (await readState()).heldRuns?.[session.id]?.length === 1);
+    await fixture.runtime.stop();
+    runtimes.splice(runtimes.indexOf(fixture.runtime), 1);
+
+    // The reply reached the state file and the process died before the resumed
+    // run got to the prompt that waited behind it.
+    const state = await readState();
+    state.permissions = [];
+    state.interrupts = {};
+    await fs.writeFile(statePath, JSON.stringify(state));
+
+    const restarted = createHaoCodeCompatibilityServer({
+      dataDir: fixture.dataDir,
+      logger: { log() {}, error() {} },
+      workerOptions: { phpBinary: process.execPath, phpArgs: [], workerPath: fixture.worker },
+      modelsMetadataLoader: fixtureModelsMetadata,
+    });
+    await restarted.start();
+    runtimes.push(restarted);
+    const baseUrl = `http://127.0.0.1:${restarted.getPort()}`;
+
+    const held = await waitFor(async () => {
+      const messages = await fetch(`${baseUrl}/session/${session.id}/message`).then((item) => item.json());
+      const turn = messages.find((record) => record.info.parentID === 'msg_user_later');
+      return turn?.info.finish === 'stop' ? turn : null;
+    });
+    expect(held.parts.filter((part) => part.type === 'text').map((part) => part.text).join('')).toBe('hello world');
+    expect((await readState()).heldRuns).toEqual({});
+  });
+
+  test('keeps a held run waiting until the restarted process answers its decision', async () => {
+    const fixture = await createRuntime();
+    await configureDeepSeek(fixture.baseUrl);
+    const session = await createSession(fixture);
+    const statePath = path.join(fixture.dataDir, 'haocode', 'runtime-state.json');
+    const readState = async () => JSON.parse(await fs.readFile(statePath, 'utf8'));
+
+    expect((await prompt(fixture.baseUrl, fixture.project, session.id, 'interrupt')).status).toBe(200);
+    const permission = await waitFor(async () => (await fetch(`${fixture.baseUrl}/permission`).then((item) => item.json()))[0] ?? null);
+    expect((await prompt(fixture.baseUrl, fixture.project, session.id, 'later')).status).toBe(200);
+    await waitFor(async () => (await readState()).heldRuns?.[session.id]?.length === 1);
+    await fixture.runtime.stop();
+    runtimes.splice(runtimes.indexOf(fixture.runtime), 1);
+
+    const restarted = createHaoCodeCompatibilityServer({
+      dataDir: fixture.dataDir,
+      logger: { log() {}, error() {} },
+      workerOptions: { phpBinary: process.execPath, phpArgs: [], workerPath: fixture.worker },
+      modelsMetadataLoader: fixtureModelsMetadata,
+    });
+    await restarted.start();
+    runtimes.push(restarted);
+    const baseUrl = `http://127.0.0.1:${restarted.getPort()}`;
+    const assistantTurns = async () => (await fetch(`${baseUrl}/session/${session.id}/message`).then((item) => item.json()))
+      .filter((record) => record.info.role === 'assistant');
+
+    // Nobody has answered the permission yet, so the prompt behind it waits on.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(await assistantTurns()).toHaveLength(1);
+    expect((await readState()).heldRuns[session.id]).toHaveLength(1);
+
+    const reply = await fetch(`${baseUrl}/session/${session.id}/permission/${permission.id}/reply`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'once' }),
+    });
+    expect(reply.status).toBe(204);
+
+    const turns = await waitFor(async () => {
+      const records = await assistantTurns();
+      return records.length === 3 && records.every((record) => record.info.finish) ? records : null;
+    }, 5000);
+    const textOf = (record) => record.parts.filter((part) => part.type === 'text').map((part) => part.text).join('');
+    expect(turns.map(textOf)).toEqual(['', 'continued', 'hello world']);
+    expect(turns.map((record) => record.info.parentID)).toEqual(['msg_user_interrupt', 'msg_user_interrupt', 'msg_user_later']);
   });
 
   test('keeps parent user messages when a limited page contains only assistant turns', async () => {
@@ -1563,27 +1984,6 @@ describe('HaoCode compatibility server', () => {
 
   // --- OAuth login flows ---------------------------------------------------
 
-  const jsonResponse = (payload, status = 200) => new Response(JSON.stringify(payload), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-
-  // Fake fetch injected into the compatibility server for OAuth token
-  // endpoints; records every call so tests can assert the request shape.
-  const createFetchStub = (handler) => {
-    const calls = [];
-    const fetchStub = async (url, init = {}) => {
-      calls.push({ url: String(url), init });
-      return handler(String(url), init);
-    };
-    fetchStub.calls = calls;
-    fetchStub.formCalls = () => calls.map((call) => ({
-      url: call.url,
-      params: Object.fromEntries(new URLSearchParams(call.init.body)),
-    }));
-    return fetchStub;
-  };
-
   const fakeJwt = (payload) => {
     const segment = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
     return `${segment({ alg: 'none' })}.${segment(payload)}.signature`;
@@ -2120,11 +2520,13 @@ describe('HaoCode compatibility server', () => {
     await configureDeepSeek(runtime.baseUrl);
     const session = await createSession(runtime);
     const dataUri = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=';
+    const pdfDataUri = 'data:application/pdf;base64,JVBERi0xLjQ=';
     const response = await prompt(runtime.baseUrl, runtime.project, session.id, 'images-probe describe', {
       parts: [
         { type: 'text', text: 'images-probe describe' },
         { type: 'file', mime: 'image/png', url: dataUri, filename: 'shot.png' },
         { type: 'file', mime: 'application/pdf', url: 'https://files.example.test/doc.pdf', filename: 'doc.pdf' },
+        { type: 'file', mime: 'application/pdf', url: pdfDataUri, filename: 'inline.pdf' },
       ],
     });
     expect(response.status).toBe(200);
@@ -2138,7 +2540,11 @@ describe('HaoCode compatibility server', () => {
     expect(payload.images).toEqual([dataUri]);
     expect(payload.prompt).toContain('[Attached image shot.png]');
     expect(payload.prompt).not.toContain('base64');
+    // The worker takes no file input, so a non-image attachment is a note. A URL
+    // the model could fetch goes in it; a data URI would only flood the prompt.
     expect(payload.prompt).toContain('[Attached file doc.pdf: https://files.example.test/doc.pdf]');
+    expect(payload.prompt).toContain('[Attached file inline.pdf]');
+    expect(payload.prompt).not.toContain('JVBERi0xLjQ');
   });
 
   test('validates and persists imagePolicy and imageVlmModel through provider settings PATCH', async () => {
@@ -2766,10 +3172,10 @@ test('steers a running session through the OpenCode 2 prompt route', async () =>
       body: JSON.stringify({ id: 'msg_steer', text: 'make it blue', delivery: 'steer' }),
     });
     payload = await steered.json();
-    if (payload?.delivery === 'steer') break;
+    if (payload?.data?.delivery === 'steer') break;
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  expect(payload).toMatchObject({ id: 'msg_steer', delivery: 'steer' });
+  expect(payload.data).toMatchObject({ id: 'msg_steer', delivery: 'steer', type: 'user' });
   const first = await started;
   expect(first.status).toBe(200);
   const messages = await fetch(`${runtime.baseUrl}/session/${session.id}/message?directory=${encodeURIComponent(runtime.project)}`);
@@ -2852,7 +3258,7 @@ test('v2 catalog routes HaoCode does not own answer with an empty envelope', asy
     expect(response.headers.get('content-type')).toContain('application/json');
     return response.json();
   };
-  for (const path of ['/api/integration', '/api/plugin', '/api/shell', '/api/pty', '/api/reference', '/api/websearch/provider', '/api/permission/saved']) {
+  for (const path of ['/api/plugin', '/api/shell', '/api/pty', '/api/reference', '/api/websearch/provider', '/api/permission/saved']) {
     const body = await listed(path);
     expect(body.location.directory).toBe(runtime.project);
     expect(body.data).toEqual([]);
@@ -2879,4 +3285,1970 @@ test('v2 catalog routes HaoCode does not own answer with an empty envelope', asy
     body: JSON.stringify({ targets: ['nowhere'] }),
   });
   expect(updated.status).toBe(204);
+});
+
+describe('OpenCode 2 wire', () => {
+  test('carries one turn as inbox, step, text, tool and execution frames', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.execution.succeeded').length > 0);
+
+    const accepted = await v2(runtime, `/session/${session.id}/prompt`, {
+      method: 'POST',
+      body: JSON.stringify({ id: 'msg_v2_turn', text: 'hello' }),
+    });
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toEqual({
+      data: {
+        id: 'msg_v2_turn',
+        sessionID: session.id,
+        time: { created: expect.any(Number) },
+        type: 'user',
+        payload: { text: 'hello' },
+        delivery: 'queue',
+      },
+    });
+
+    const frames = await collected;
+    expect(frames.map((frame) => frame.type)).toEqual([
+      'session.inbox.enqueued',
+      'session.renamed',
+      'session.step.started',
+      'session.execution.started',
+      'session.text.started',
+      'session.text.delta',
+      'session.text.ended',
+      'session.tool.input.started',
+      'session.tool.called',
+      'session.tool.success',
+      'session.text.started',
+      'session.text.delta',
+      'session.text.ended',
+      'session.step.ended',
+      'session.execution.succeeded',
+    ]);
+    // The hub replays by event id, so every frame needs one of its own.
+    expect(new Set(frames.map((frame) => frame.id)).size).toBe(frames.length);
+
+    const assistantId = ofType(frames, 'session.step.started')[0].data.assistantMessageID;
+    expect(frames[0].data).toEqual({
+      sessionID: session.id,
+      inboxID: 'msg_v2_turn',
+      item: { type: 'user', payload: { text: 'hello' }, delivery: 'queue' },
+    });
+    expect(ofType(frames, 'session.step.started')[0].data).toMatchObject({
+      sessionID: session.id,
+      assistantMessageID: assistantId,
+      agent: 'build',
+      model: { providerID: 'deepseek', id: 'deepseek-v4-flash' },
+    });
+    expect(ofType(frames, 'session.text.started').map((frame) => frame.data)).toEqual([
+      { sessionID: session.id, assistantMessageID: assistantId, ordinal: 0 },
+      { sessionID: session.id, assistantMessageID: assistantId, ordinal: 1 },
+    ]);
+    expect(ofType(frames, 'session.text.delta').map((frame) => frame.data.delta)).toEqual(['hello ', 'world']);
+    expect(ofType(frames, 'session.text.ended').map((frame) => [frame.data.ordinal, frame.data.text])).toEqual([
+      [0, 'hello '],
+      [1, 'world'],
+    ]);
+    const [toolStarted] = ofType(frames, 'session.tool.input.started');
+    expect(toolStarted.data).toMatchObject({ sessionID: session.id, assistantMessageID: assistantId, name: 'Read' });
+    expect(ofType(frames, 'session.tool.called')[0].data).toMatchObject({
+      id: toolStarted.data.id,
+      input: { file_path: 'README.md' },
+      executed: true,
+    });
+    expect(ofType(frames, 'session.tool.success')[0].data).toMatchObject({
+      id: toolStarted.data.id,
+      content: [{ type: 'text', text: '# Fixture' }],
+      executed: true,
+    });
+    expect(ofType(frames, 'session.step.ended')[0].data).toMatchObject({
+      sessionID: session.id,
+      assistantMessageID: assistantId,
+      finish: 'stop',
+      cost: 0.002,
+      tokens: { input: 3, output: 2 },
+    });
+    expect(ofType(frames, 'session.execution.started')[0].data).toEqual({ sessionID: session.id });
+    expect(ofType(frames, 'session.execution.succeeded')[0].data).toEqual({ sessionID: session.id });
+
+    const history = await v2(runtime, `/session/${session.id}/message`).then((response) => response.json());
+    const assistant = history.data.find((message) => message.type === 'assistant');
+    expect(assistant.content.map((item) => item.type)).toEqual(['text', 'tool', 'text']);
+    expect(assistant.content[1]).toMatchObject({
+      name: 'Read',
+      state: { status: 'completed', content: [{ type: 'text', text: '# Fixture' }] },
+    });
+    expect(assistant).toMatchObject({ finish: 'stop', cost: 0.002 });
+
+    const stored = await v2(runtime, `/session/${session.id}`).then((response) => response.json());
+    expect(stored.data.outcome).toBe('succeeded');
+    expect(stored.data.time.idle).toBeGreaterThan(0);
+  });
+
+  test('derives an attachment media type from its name without reading inherited keys', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+
+    const accepted = await v2(runtime, `/session/${session.id}/prompt`, {
+      method: 'POST',
+      body: JSON.stringify({
+        id: 'msg_v2_files',
+        text: 'look at these',
+        files: [
+          { uri: 'https://files.example.test/notes.md', name: 'notes.md' },
+          { uri: 'https://files.example.test/archive.tar', name: 'archive.tar' },
+          { uri: 'https://files.example.test/a.constructor', name: 'a.constructor' },
+        ],
+      }),
+    });
+    expect(accepted.status).toBe(200);
+    const { data } = await accepted.json();
+    expect(data.payload.files.map((file) => [file.name, file.mime])).toEqual([
+      ['notes.md', 'text/markdown'],
+      ['archive.tar', 'application/octet-stream'],
+      ['a.constructor', 'application/octet-stream'],
+    ]);
+  });
+
+  test('answers a pending permission through the session routes', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, resumedRunEnded);
+
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'interrupt')).status).toBe(200);
+    const pending = await waitFor(async () => (
+      await v2(runtime, `/session/${session.id}/permission`).then((response) => response.json())).data[0] ?? null);
+    expect(pending).toEqual({
+      id: 'req_act_1',
+      sessionID: session.id,
+      action: 'Bash',
+      resources: ['pwd'],
+      metadata: {
+        command: 'pwd',
+        input: { command: 'pwd' },
+        description: 'Run pwd',
+        _fe_interruptId: 'int_1',
+        _fe_actionId: 'act_1',
+      },
+    });
+    expect((await v2(runtime, `/session/${session.id}/permission/req_act_1`).then((response) => response.json())).data).toEqual(pending);
+    expect((await v2(runtime, '/permission/request').then((response) => response.json())).data).toEqual([pending]);
+
+    const invalid = await v2(runtime, `/session/${session.id}/permission/req_act_1/reply`, {
+      method: 'POST',
+      body: JSON.stringify({ decision: 'maybe' }),
+    });
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toMatchObject({ _tag: 'InvalidRequestError' });
+
+    const replied = await v2(runtime, `/session/${session.id}/permission/req_act_1/reply`, {
+      method: 'POST',
+      body: JSON.stringify({ decision: 'once', message: 'ok' }),
+    });
+    expect(replied.status).toBe(204);
+
+    // A settled request is gone, and the client reads that 404 as "already answered".
+    const settled = await v2(runtime, `/session/${session.id}/permission/req_act_1`);
+    expect(settled.status).toBe(404);
+    expect(await settled.json()).toMatchObject({ _tag: 'PermissionNotFoundError', requestID: 'req_act_1' });
+
+    const frames = await collected;
+    expect(ofType(frames, 'permission.asked')[0].data).toEqual(pending);
+    expect(ofType(frames, 'permission.replied')[0].data).toEqual({ sessionID: session.id, requestID: 'req_act_1', reply: 'once' });
+    expect(endedTexts(frames)).toContain('continued');
+  });
+
+  test('answers a pending form and refuses an answer the SDK would reject', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, resumedRunEnded);
+
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'question')).status).toBe(200);
+    const form = await waitFor(async () => (
+      await v2(runtime, `/session/${session.id}/form`).then((response) => response.json())).data[0] ?? null);
+    expect(form).toEqual({
+      id: 'req_act_question',
+      sessionID: session.id,
+      title: 'Continue?',
+      fields: [{
+        key: 'question_1',
+        title: 'Continue?',
+        required: true,
+        type: 'string',
+        options: [{ value: 'Yes', label: 'Yes' }, { value: 'No', label: 'No' }],
+        custom: false,
+      }],
+    });
+    expect((await v2(runtime, `/session/${session.id}/form/${form.id}`).then((response) => response.json())).data).toEqual({
+      ...form,
+      state: { status: 'pending' },
+    });
+
+    const refused = async (answer) => {
+      const response = await v2(runtime, `/session/${session.id}/form/${form.id}/reply`, {
+        method: 'POST',
+        body: JSON.stringify({ answer }),
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ _tag: 'FormInvalidAnswerError', id: form.id });
+    };
+    await refused({});
+    await refused({ question_1: 'Maybe' });
+
+    const replied = await v2(runtime, `/session/${session.id}/form/${form.id}/reply`, {
+      method: 'POST',
+      body: JSON.stringify({ answer: { question_1: 'Yes' } }),
+    });
+    expect(replied.status).toBe(204);
+
+    const frames = await collected;
+    expect(ofType(frames, 'form.created')[0].data).toEqual({ form });
+    expect(ofType(frames, 'form.replied')[0].data).toEqual({ id: form.id, sessionID: session.id, answer: { question_1: 'Yes' } });
+    expect(endedTexts(frames)).toContain('answered');
+    expect((await v2(runtime, `/session/${session.id}/form`).then((response) => response.json())).data).toEqual([]);
+  });
+
+  test('cancels a pending form and resumes the run', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, resumedRunEnded);
+
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'question')).status).toBe(200);
+    const form = await waitFor(async () => (
+      await v2(runtime, `/session/${session.id}/form`).then((response) => response.json())).data[0] ?? null);
+
+    const cancelled = await v2(runtime, `/session/${session.id}/form/${form.id}`, { method: 'DELETE' });
+    expect(cancelled.status).toBe(204);
+
+    const frames = await collected;
+    expect(ofType(frames, 'form.cancelled')[0].data).toEqual({ id: form.id, sessionID: session.id });
+    expect(endedTexts(frames)).toContain('rejected');
+  });
+
+  test('answers a multi-select with the list the engine reads', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, resumedRunEnded);
+
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'question-multi')).status).toBe(200);
+    const form = await waitFor(async () => (
+      await v2(runtime, `/session/${session.id}/form`).then((response) => response.json())).data[0] ?? null);
+    expect(form.fields[0]).toEqual({
+      key: 'question_1',
+      title: 'Pick some',
+      required: true,
+      type: 'multiselect',
+      options: [{ value: 'A', label: 'A' }, { value: 'B', label: 'B' }],
+      custom: false,
+    });
+
+    // A multi-select takes a list; a bare value is the wrong shape.
+    const refused = await v2(runtime, `/session/${session.id}/form/${form.id}/reply`, {
+      method: 'POST',
+      body: JSON.stringify({ answer: { question_1: 'A' } }),
+    });
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toMatchObject({ _tag: 'FormInvalidAnswerError', id: form.id });
+
+    const replied = await v2(runtime, `/session/${session.id}/form/${form.id}/reply`, {
+      method: 'POST',
+      body: JSON.stringify({ answer: { question_1: ['A', 'B'] } }),
+    });
+    expect(replied.status).toBe(204);
+
+    const frames = await collected;
+    expect(endedTexts(frames)).toContain('answered');
+  });
+
+  test('interrupts a running session and reports the stop on the wire', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.execution.interrupted').length > 0);
+
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'wait')).status).toBe(200);
+    await waitFor(async () => runtime.runtime.supervisor.isRunning(session.id));
+
+    const interrupted = await v2(runtime, `/session/${session.id}/interrupt`, { method: 'POST', body: '{}' });
+    expect(interrupted.status).toBe(200);
+    expect(await interrupted.json()).toEqual({ interrupted: true });
+
+    const frames = await collected;
+    expect(ofType(frames, 'session.step.failed')[0].data).toMatchObject({
+      sessionID: session.id,
+      error: { type: 'aborted', message: 'aborted' },
+      finish: 'error',
+    });
+    expect(ofType(frames, 'session.execution.interrupted')[0].data).toEqual({ sessionID: session.id, reason: 'user' });
+
+    const stored = await v2(runtime, `/session/${session.id}`).then((response) => response.json());
+    expect(stored.data.outcome).toBe('interrupted');
+    const idleAt = stored.data.time.idle;
+    expect(idleAt).toBeGreaterThan(0);
+
+    // Nothing is running any more, so there is nothing to interrupt and no new idle time to record.
+    const again = await v2(runtime, `/session/${session.id}/interrupt`, { method: 'POST', body: '{}' });
+    expect(await again.json()).toEqual({ interrupted: false });
+    const after = await v2(runtime, `/session/${session.id}`).then((response) => response.json());
+    expect(after.data.time.idle).toBe(idleAt);
+  });
+
+  test('keeps the viewed watermark monotone and refuses a non-numeric idle', async () => {
+    const runtime = await createRuntime();
+    const session = await createSession(runtime);
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.viewed').length >= 2);
+
+    const view = (sessionId, body) => v2(runtime, `/session/${sessionId}/view`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    expect((await view(session.id, { idle: 200 })).status).toBe(204);
+    expect((await view(session.id, { idle: 100 })).status).toBe(204);
+
+    const stored = await v2(runtime, `/session/${session.id}`).then((response) => response.json());
+    expect(stored.data.time.viewed).toBe(200);
+    expect((await collected).map((frame) => frame.data)).toEqual([
+      { sessionID: session.id, idle: 200 },
+      { sessionID: session.id, idle: 200 },
+    ]);
+
+    const unknown = await view('ses_missing', { idle: 300 });
+    expect(unknown.status).toBe(404);
+    expect(await unknown.json()).toMatchObject({ _tag: 'SessionNotFoundError' });
+    for (const body of [{}, { idle: null }, { idle: '300' }]) {
+      const refused = await view(session.id, body);
+      expect(refused.status).toBe(400);
+      expect(await refused.json()).toMatchObject({ _tag: 'InvalidRequestError' });
+    }
+  });
+
+  test('queues synthetic context for the next prompt without waking the session', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.execution.succeeded').length > 0);
+
+    const body = { id: 'msg_ctx_1', text: 'ctx one', description: 'from a file', metadata: { source: 'file' }, resume: false };
+    const synthetic = () => v2(runtime, `/session/${session.id}/synthetic`, { method: 'POST', body: JSON.stringify(body) });
+    const accepted = await synthetic();
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toEqual({
+      data: {
+        id: 'msg_ctx_1',
+        sessionID: session.id,
+        time: { created: expect.any(Number) },
+        type: 'synthetic',
+        payload: { text: 'ctx one', description: 'from a file', metadata: { source: 'file' } },
+        delivery: 'queue',
+      },
+    });
+
+    // A retry after a lost response returns the same record instead of a second one.
+    expect((await (await synthetic()).json()).data.id).toBe('msg_ctx_1');
+    const before = await v2(runtime, `/session/${session.id}/message`).then((response) => response.json());
+    expect(before.data.filter((message) => message.id === 'msg_ctx_1')).toHaveLength(1);
+    expect(before.data.some((message) => message.type === 'assistant')).toBe(false);
+    expect(await fetch(`${runtime.baseUrl}/session/status`).then((response) => response.json())).toEqual({});
+    expect((await v2(runtime, `/session/${session.id}/inbox`).then((response) => response.json())).data).toEqual([]);
+
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'echo-prompt')).status).toBe(200);
+    const frames = await collected;
+    // The chat derives the synthetic message's id from the event id.
+    expect(ofType(frames, 'session.synthetic')[0].id).toBe('evt_ctx_1');
+    expect(ofType(frames, 'session.synthetic')[0].data).toEqual({
+      sessionID: session.id,
+      text: 'ctx one',
+      description: 'from a file',
+      metadata: { source: 'file' },
+    });
+    expect(endedTexts(frames)).toEqual(['ctx one\n\necho-prompt']);
+  });
+
+  test('steers a running session with resumed synthetic input', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.execution.succeeded').length > 0);
+
+    const started = prompt(runtime.baseUrl, runtime.project, session.id, 'hold-for-steer');
+    await waitFor(async () => runtime.runtime.supervisor.isRunning(session.id));
+    const steered = await v2(runtime, `/session/${session.id}/synthetic`, {
+      method: 'POST',
+      body: JSON.stringify({ text: 'make it blue', resume: true, delivery: 'steer' }),
+    });
+    expect(steered.status).toBe(200);
+    expect((await steered.json()).data).toMatchObject({
+      type: 'synthetic',
+      delivery: 'steer',
+      payload: { text: 'make it blue' },
+    });
+    expect((await started).status).toBe(200);
+
+    const frames = await collected;
+    expect(endedTexts(frames).join('')).toContain('make it blue');
+  });
+
+  test('hands the worker a base URL without the trailing v1 the SDK appends', async () => {
+    const runtime = await createRuntime();
+    const created = await fetch(`${runtime.baseUrl}/provider/custom`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Acme Gateway',
+        providerType: 'openai_chat',
+        baseUrl: 'https://gw.example.test/v1',
+        models: ['acme-pro'],
+        apiKey: 'sk-acme',
+      }),
+    });
+    expect(created.status).toBe(200);
+    const session = await createSession(runtime);
+    const response = await prompt(runtime.baseUrl, runtime.project, session.id, 'provider-base-probe', {
+      model: { providerID: 'acme-gateway', modelID: 'acme-pro' },
+    });
+    expect(response.status).toBe(200);
+
+    const stopped = await waitForAssistantStop(runtime.baseUrl, session.id);
+    const probe = JSON.parse(stopped.at(-1).parts.find((part) => part.type === 'text').text);
+    expect(probe).toEqual({ baseUrl: 'https://gw.example.test' });
+    // The settings the UI reads keep what the user configured.
+    const settings = await fetch(`${runtime.baseUrl}/provider/acme-gateway/settings`).then((item) => item.json());
+    expect(settings.baseUrl).toBe('https://gw.example.test/v1');
+  });
+
+  test('clears a busy status left behind by a process that died mid-run', async () => {
+    const runtime = await createRuntime();
+    const session = await createSession(runtime);
+    await runtime.runtime.stop();
+    const statePath = path.join(runtime.dataDir, 'haocode', 'runtime-state.json');
+    const state = JSON.parse(await fs.readFile(statePath, 'utf8'));
+    state.statuses[session.id] = { type: 'busy' };
+    await fs.writeFile(statePath, JSON.stringify(state));
+
+    const restarted = createHaoCodeCompatibilityServer({
+      dataDir: runtime.dataDir,
+      logger: { log() {}, error() {} },
+      workerOptions: { phpBinary: process.execPath, phpArgs: [], workerPath: runtime.worker },
+      modelsMetadataLoader: async () => ({ metadata: {} }),
+    });
+    runtimes.push(restarted);
+    await restarted.start();
+
+    const statuses = await fetch(`http://127.0.0.1:${restarted.getPort()}/session/status`).then((response) => response.json());
+    expect(statuses).toEqual({});
+  });
+
+  test('answers the background job list with an empty envelope', async () => {
+    const runtime = await createRuntime();
+    expect(await v2(runtime, '/experimental/job').then((response) => response.json())).toEqual({ data: [] });
+  });
+
+  test('answers a route this engine does not serve with a tagged JSON 404', async () => {
+    const runtime = await createRuntime();
+    const response = await v2(runtime, '/worktree', { method: 'POST', body: '{}' });
+    expect(response.status).toBe(404);
+    expect(response.headers.get('content-type')).toContain('application/json');
+    expect(await response.json()).toEqual({
+      _tag: 'NotFoundError',
+      message: 'POST /worktree is not available on the HaoCode engine.',
+    });
+  });
+
+  test('serves the stream without a directory as the global one', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    // The web server's hub and the VS Code webview read `/api/event` with no
+    // directory and no header, and a session of any project has to reach it.
+    const stream = await fetch(`${runtime.baseUrl}/api/event`);
+    const collected = readSseEvents(stream, (frames) => frames.some((frame) => frame.payload?.type === 'session.execution.succeeded'));
+
+    const accepted = await v2(runtime, `/session/${session.id}/prompt`, {
+      method: 'POST',
+      body: JSON.stringify({ id: 'msg_global', text: 'hello' }),
+    });
+    expect(accepted.status).toBe(200);
+
+    const frames = await collected;
+    expect(frames.filter((frame) => frame.payload.type === 'session.text.ended').map((frame) => frame.payload.data.text)).toEqual(['hello ', 'world']);
+    expect(frames.map((frame) => frame.payload.type)).toContain('session.execution.succeeded');
+    // A stream with no scope of its own reads the directory off every frame.
+    expect(frames.every((frame) => frame.directory === runtime.project && frame.id === frame.payload.id)).toBe(true);
+  });
+});
+
+describe('provider connections', () => {
+  // The suites run beside the developer's own shell, which may export provider
+  // keys. A provider such a variable connects would show up as connected and
+  // change what the catalog and the default model report.
+  const withoutProviderEnvironment = async (runtime, run) => {
+    const { all } = await fetch(`${runtime.baseUrl}/provider`).then((response) => response.json());
+    const names = [...new Set(all.flatMap((provider) => provider.env ?? []))];
+    const saved = names.map((name) => [name, process.env[name]]);
+    for (const [name] of saved) delete process.env[name];
+    try {
+      return await run();
+    } finally {
+      for (const [name, value] of saved) if (value !== undefined) process.env[name] = value;
+    }
+  };
+
+  const probeBaseUrl = async (runtime, providerId, modelId) => {
+    const session = await createSession(runtime);
+    const response = await prompt(runtime.baseUrl, runtime.project, session.id, 'provider-base-probe', {
+      model: { providerID: providerId, modelID: modelId },
+    });
+    expect(response.status).toBe(200);
+    const stopped = await waitForAssistantStop(runtime.baseUrl, session.id);
+    return JSON.parse(stopped.at(-1).parts.find((part) => part.type === 'text').text).baseUrl;
+  };
+
+  const connectKey = (runtime, providerId, key = 'test-key') => v2(runtime, `/integration/${providerId}/connect/key`, {
+    method: 'POST',
+    body: JSON.stringify({ key }),
+  });
+
+  test('lists what each provider can be connected with and how it is connected', async () => {
+    const runtime = await createRuntime();
+    await withoutProviderEnvironment(runtime, async () => {
+      const catalog = await v2(runtime, '/integration').then((response) => response.json());
+      expect(catalog.location.directory).toBe(runtime.project);
+      const byId = Object.fromEntries(catalog.data.map((integration) => [integration.id, integration]));
+      expect(byId.deepseek).toEqual({
+        id: 'deepseek',
+        name: 'DeepSeek',
+        methods: [{ type: 'key', label: 'DeepSeek API key' }],
+        connections: [],
+      });
+      expect(byId.anthropic.methods).toEqual([
+        { type: 'key', label: 'Anthropic API key' },
+        { id: 'oauth', type: 'oauth', label: 'Claude Pro/Max（浏览器授权）' },
+      ]);
+      // A local server with nothing configured has nothing to connect.
+      expect(byId.ollama).toBeUndefined();
+      expect(byId.lmstudio).toBeUndefined();
+    });
+  });
+
+  test('connects a provider with a key and reports the credential it stored', async () => {
+    const runtime = await createRuntime();
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'credential.updated').length > 0);
+
+    expect((await connectKey(runtime, 'deepseek')).status).toBe(204);
+
+    const frames = await collected;
+    expect(ofType(frames, 'credential.updated')[0].data).toEqual({ integrationID: 'deepseek', credentialID: 'cred_deepseek' });
+    expect(await v2(runtime, '/integration/deepseek').then((response) => response.json())).toEqual({
+      location: { directory: runtime.project },
+      data: {
+        id: 'deepseek',
+        name: 'DeepSeek',
+        methods: [{ type: 'key', label: 'DeepSeek API key' }],
+        connections: [{ type: 'credential', id: 'cred_deepseek', label: 'DeepSeek', method: 'key' }],
+      },
+    });
+    // The key is in the store, where the worker reads it from, and in no answer.
+    expect(await runtime.runtime.credentials.list()).toEqual([
+      { id: 'cred_deepseek', integrationID: 'deepseek', label: 'DeepSeek', active: true, value: { type: 'key', key: 'test-key' } },
+    ]);
+
+    const missing = await connectKey(runtime, 'deepseek', '  ');
+    expect(missing.status).toBe(400);
+    expect(await missing.json()).toMatchObject({ _tag: 'InvalidRequestError' });
+    const unknown = await connectKey(runtime, 'acme-gateway');
+    expect(unknown.status).toBe(404);
+    expect(await unknown.json()).toMatchObject({ _tag: 'IntegrationNotFoundError', integrationID: 'acme-gateway' });
+  });
+
+  test('renames, activates and removes the one credential a provider has', async () => {
+    const runtime = await createRuntime();
+    expect((await connectKey(runtime, 'deepseek')).status).toBe(204);
+
+    const renamed = await v2(runtime, '/credential/cred_deepseek', { method: 'PATCH', body: JSON.stringify({ label: 'Work key' }) });
+    expect(renamed.status).toBe(204);
+    expect((await v2(runtime, '/integration/deepseek').then((response) => response.json())).data.connections).toEqual([
+      { type: 'credential', id: 'cred_deepseek', label: 'Work key', method: 'key' },
+    ]);
+    expect((await runtime.runtime.credentials.list())[0].label).toBe('Work key');
+
+    // The only account a provider has is the active one.
+    expect((await v2(runtime, '/credential/cred_deepseek/activate', { method: 'POST', body: '{}' })).status).toBe(204);
+    const unlabelled = await v2(runtime, '/credential/cred_deepseek', { method: 'PATCH', body: '{}' });
+    expect(unlabelled.status).toBe(400);
+    expect(await unlabelled.json()).toMatchObject({ _tag: 'InvalidRequestError' });
+
+    expect((await v2(runtime, '/credential/cred_deepseek', { method: 'DELETE' })).status).toBe(204);
+    expect((await v2(runtime, '/integration/deepseek').then((response) => response.json())).data.connections).toEqual([]);
+    expect(await runtime.runtime.credentials.list()).toEqual([]);
+    expect(await runtime.runtime.store.read((state) => state.providers.deepseek?.apiKey ?? null)).toBeNull();
+
+    // Nothing is stored any more, so the credential is gone.
+    for (const [method, path] of [['PATCH', '/credential/cred_deepseek'], ['POST', '/credential/cred_deepseek/activate'], ['DELETE', '/credential/cred_deepseek']]) {
+      const response = await v2(runtime, path, { method, body: '{}' });
+      expect(response.status).toBe(404);
+      expect(await response.json()).toMatchObject({ _tag: 'CredentialNotFoundError', credentialID: 'cred_deepseek' });
+    }
+  });
+
+  test('removing the credential takes a browser login with it', async () => {
+    const runtime = await createRuntime();
+    await runtime.runtime.store.mutate((state) => {
+      state.providers.anthropic = { apiKey: 'test-key', oauth: { access: 'at_1', refresh: 'rt_1', expires: Date.now() + 3_600_000 } };
+    });
+
+    // A provider has one account, and the browser login is the one it reports.
+    expect((await v2(runtime, '/integration/anthropic').then((response) => response.json())).data.connections).toEqual([
+      { type: 'credential', id: 'cred_anthropic', label: 'Anthropic', method: 'oauth' },
+    ]);
+    expect((await v2(runtime, '/credential/cred_anthropic', { method: 'DELETE' })).status).toBe(204);
+    expect(await runtime.runtime.store.read((state) => state.providers.anthropic ?? null)).toEqual({});
+  });
+
+  test('signs in through an attempt that stays open until the right code arrives', async () => {
+    const fetchStub = createFetchStub(async (url) => {
+      expect(url).toBe('https://console.anthropic.com/v1/oauth/token');
+      return jsonResponse({ access_token: 'at_1', refresh_token: 'rt_1', expires_in: 3600 });
+    });
+    const runtime = await createRuntime({ fetchImpl: fetchStub });
+
+    const started = await v2(runtime, '/integration/anthropic/connect/oauth', { method: 'POST', body: JSON.stringify({ methodID: 'oauth' }) });
+    expect(started.status).toBe(200);
+    const attempt = (await started.json()).data;
+    // Bun's toMatchObject writes its matchers over the fields it checked, so the
+    // values the rest of the test needs are read first.
+    const { attemptID, url } = attempt;
+    expect(attempt).toMatchObject({
+      mode: 'code',
+      url: expect.stringContaining('https://claude.ai/oauth/authorize'),
+      instructions: expect.any(String),
+    });
+    const state = new URL(url).searchParams.get('state');
+    const status = () => v2(runtime, `/integration/anthropic/connect/oauth/${attemptID}`).then((response) => response.json());
+    expect((await status()).data).toMatchObject({ status: 'pending' });
+
+    // A code that does not carry the attempt's state is refused before any
+    // token request, and the attempt waits for a corrected one.
+    const wrong = await v2(runtime, `/integration/anthropic/connect/oauth/${attemptID}/complete`, {
+      method: 'POST',
+      body: JSON.stringify({ code: 'code_abc#forged-state' }),
+    });
+    expect(wrong.status).toBe(400);
+    expect(fetchStub.calls).toHaveLength(0);
+    expect((await status()).data).toMatchObject({ status: 'pending' });
+
+    const completed = await v2(runtime, `/integration/anthropic/connect/oauth/${attemptID}/complete`, {
+      method: 'POST',
+      body: JSON.stringify({ code: `code_abc#${state}` }),
+    });
+    expect(completed.status).toBe(204);
+    expect((await status()).data).toMatchObject({ status: 'complete' });
+    expect((await v2(runtime, '/integration/anthropic').then((response) => response.json())).data.connections).toEqual([
+      { type: 'credential', id: 'cred_anthropic', label: 'Anthropic', method: 'oauth' },
+    ]);
+
+    // A cancelled attempt is gone.
+    const second = (await (await v2(runtime, '/integration/anthropic/connect/oauth', { method: 'POST', body: '{}' })).json()).data;
+    expect((await v2(runtime, `/integration/anthropic/connect/oauth/${second.attemptID}`, { method: 'DELETE' })).status).toBe(204);
+    expect((await v2(runtime, `/integration/anthropic/connect/oauth/${second.attemptID}`)).status).toBe(404);
+
+    const unsupported = await v2(runtime, '/integration/deepseek/connect/oauth', { method: 'POST', body: '{}' });
+    expect(unsupported.status).toBe(400);
+    const unknownAttempt = await v2(runtime, '/integration/anthropic/connect/oauth/att_missing');
+    expect(unknownAttempt.status).toBe(404);
+    expect(await unknownAttempt.json()).toMatchObject({ _tag: 'IntegrationAttemptNotFoundError' });
+  });
+
+  test('finishes a browser sign-in when the address the browser landed on comes back', async () => {
+    const fetchStub = createFetchStub(async (url) => {
+      expect(url).toBe('https://auth.openai.com/oauth/token');
+      return jsonResponse({ access_token: 'oat_1', refresh_token: 'ort_1', expires_in: 3600 });
+    });
+    // Port 0 binds an ephemeral listener port for the test.
+    const runtime = await createRuntime({ fetchImpl: fetchStub, oauthCallbackPorts: [0] });
+
+    const started = await v2(runtime, '/integration/openai/connect/oauth', { method: 'POST', body: JSON.stringify({ methodID: 'oauth' }) });
+    expect(started.status).toBe(200);
+    const attempt = (await started.json()).data;
+    expect(attempt.mode).toBe('auto');
+    const authorizeUrl = new URL(attempt.url);
+    const redirect = new URL(authorizeUrl.searchParams.get('redirect_uri'));
+    redirect.searchParams.set('code', 'ocode_1');
+    redirect.searchParams.set('state', authorizeUrl.searchParams.get('state'));
+
+    // An address without a code leaves the attempt waiting.
+    const withoutCode = await v2(runtime, `/integration/openai/connect/oauth/${attempt.attemptID}/complete`, {
+      method: 'POST',
+      body: JSON.stringify({ code: 'https://example.test/landing' }),
+    });
+    expect(withoutCode.status).toBe(400);
+
+    const landing = await fetch(redirect);
+    expect(landing.status).toBe(200);
+    const status = await waitFor(async () => {
+      const { data } = await v2(runtime, `/integration/openai/connect/oauth/${attempt.attemptID}`).then((response) => response.json());
+      return data.status === 'complete' ? data : null;
+    });
+    expect(status).toMatchObject({ status: 'complete' });
+    expect((await v2(runtime, '/integration/openai').then((response) => response.json())).data.connections).toEqual([
+      { type: 'credential', id: 'cred_openai', label: 'OpenAI', method: 'oauth' },
+    ]);
+  });
+
+  test('starts a new session on the first model of the first connected provider', async () => {
+    const runtime = await createRuntime();
+    await withoutProviderEnvironment(runtime, async () => {
+      // Local servers need no key, and nothing else is connected.
+      expect(await fetch(`${runtime.baseUrl}/model/default`).then((response) => response.json())).toBeNull();
+      const none = await v2(runtime, '/model/default').then((response) => response.json());
+      expect(none).toEqual({ location: { directory: runtime.project }, data: null });
+
+      expect((await connectKey(runtime, 'deepseek')).status).toBe(204);
+      const deepseek = await v2(runtime, '/model/default').then((response) => response.json());
+      expect(deepseek.data).toMatchObject({ id: 'deepseek-v4-flash', modelID: 'deepseek-v4-flash', providerID: 'deepseek' });
+
+      // Anthropic comes first in the registry, so its first model wins once it is connected.
+      expect((await connectKey(runtime, 'anthropic')).status).toBe(204);
+      expect((await v2(runtime, '/model/default').then((response) => response.json())).data)
+        .toMatchObject({ providerID: 'anthropic', modelID: 'claude-sonnet-4-20250514' });
+
+      expect((await v2(runtime, '/credential/cred_anthropic', { method: 'DELETE' })).status).toBe(204);
+      expect((await v2(runtime, '/model/default').then((response) => response.json())).data).toMatchObject({ providerID: 'deepseek' });
+    });
+  });
+
+  test('sends the three versioned presets through the loopback path proxy', async () => {
+    const runtime = await createRuntime();
+    expect((await connectKey(runtime, 'zai')).status).toBe(204);
+
+    expect(await probeBaseUrl(runtime, 'zai', 'glm-5.1')).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/zai$/);
+    // The settings the UI reads keep what the preset is configured with.
+    const settings = await fetch(`${runtime.baseUrl}/provider/zai/settings`).then((response) => response.json());
+    expect(settings.baseUrl).toBe('https://open.bigmodel.cn/api/paas/v4');
+
+    // Every other provider keeps its own base URL.
+    await configureDeepSeek(runtime.baseUrl);
+    expect(await probeBaseUrl(runtime, 'deepseek', 'deepseek-v4-flash')).toBe('https://api.deepseek.com');
+  });
+
+  test('refuses the ways into a new provider when enterprise mode is on', async () => {
+    const runtime = await createRuntime({ readEnterpriseMode: () => true });
+    const refused = async (path, init) => {
+      const response = await v2(runtime, path, init);
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({ error: ENTERPRISE_MODE_ERROR, code: 'enterprise_mode' });
+    };
+
+    await refused('/auth/deepseek', { method: 'PUT', body: JSON.stringify({ type: 'api', key: 'test-key' }) });
+    await refused('/provider/custom', { method: 'PUT', body: JSON.stringify({ name: 'Acme', providerType: 'openai_chat', baseUrl: 'https://acme.example.test/v1' }) });
+    await refused('/provider/anthropic/oauth/authorize', { method: 'POST', body: JSON.stringify({ method: 0 }) });
+    await refused('/provider/zai/models');
+    await refused('/integration/deepseek/connect/key', { method: 'POST', body: JSON.stringify({ key: 'test-key' }) });
+    await refused('/integration/anthropic/connect/oauth', { method: 'POST', body: JSON.stringify({ methodID: 'oauth' }) });
+    await refused('/integration/anthropic/connect/oauth/att_1/complete', { method: 'POST', body: JSON.stringify({ code: 'x' }) });
+
+    // The app's own unprefixed routes are the same way in.
+    const unprefixed = await fetch(`${runtime.baseUrl}/auth/deepseek`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'api', key: 'test-key' }),
+    });
+    expect(unprefixed.status).toBe(403);
+
+    // Nothing was stored, and reading what exists stays allowed.
+    expect(await runtime.runtime.store.read((state) => state.providers.deepseek ?? null)).toBeNull();
+    expect((await v2(runtime, '/integration')).status).toBe(200);
+    expect((await v2(runtime, '/provider')).status).toBe(200);
+  });
+});
+
+describe('prompts and commands', () => {
+  test('runs a message that is nothing but the context admitted ahead of it', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.execution.succeeded').length > 0);
+
+    const context = await v2(runtime, `/session/${session.id}/synthetic`, {
+      method: 'POST',
+      body: JSON.stringify({ id: 'msg_ctx_only', text: 'ctx only echo-prompt', resume: false }),
+    });
+    expect(context.status).toBe(200);
+
+    // The composer sends this when the user typed nothing and attached only context.
+    const accepted = await v2(runtime, `/session/${session.id}/prompt`, {
+      method: 'POST',
+      body: JSON.stringify({ id: 'msg_empty', text: '' }),
+    });
+    expect(accepted.status).toBe(200);
+
+    const frames = await collected;
+    expect(endedTexts(frames)).toEqual(['ctx only echo-prompt']);
+    const history = await v2(runtime, `/session/${session.id}/message`).then((response) => response.json());
+    expect(history.data.filter((message) => message.type === 'user').map((message) => message.id)).toEqual(['msg_empty']);
+
+    // With no context waiting, an empty message is not a message.
+    const empty = await v2(runtime, `/session/${session.id}/prompt`, {
+      method: 'POST',
+      body: JSON.stringify({ id: 'msg_none', text: '' }),
+    });
+    expect(empty.status).toBe(400);
+    expect(await empty.json()).toMatchObject({ _tag: 'InvalidRequestError' });
+  });
+
+  test('refuses a second prompt_async while the session runs and hands a prompt to the running turn', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.execution.interrupted').length > 0);
+
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'wait')).status).toBe(200);
+    await waitFor(async () => runtime.runtime.supervisor.isRunning(session.id));
+
+    const refused = await v2(runtime, `/session/${session.id}/prompt_async`, {
+      method: 'POST',
+      body: JSON.stringify({ id: 'msg_busy', text: 'second' }),
+    });
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ _tag: 'SessionBusyError', sessionID: session.id });
+
+    const delivered = await v2(runtime, `/session/${session.id}/prompt`, {
+      method: 'POST',
+      body: JSON.stringify({ id: 'msg_queued', text: 'queued' }),
+    });
+    expect(delivered.status).toBe(200);
+    expect((await delivered.json()).data).toMatchObject({ id: 'msg_queued', delivery: 'queue' });
+
+    expect((await v2(runtime, `/session/${session.id}/interrupt`, { method: 'POST', body: '{}' })).status).toBe(200);
+
+    const frames = await collected;
+    // Every accepted message is in the transcript the moment it is accepted.
+    expect(ofType(frames, 'session.inbox.enqueued').map((frame) => frame.data.inboxID)).toEqual(['msg_user_wait', 'msg_queued']);
+    const history = await v2(runtime, `/session/${session.id}/message`).then((response) => response.json());
+    expect(history.data.filter((message) => message.type === 'user').map((message) => message.id)).toEqual(['msg_user_wait', 'msg_queued']);
+  });
+
+  const writeCommand = async (project, name, contents) => {
+    const directory = path.join(project, '.opencode', 'commands');
+    await fs.mkdir(directory, { recursive: true });
+    await fs.writeFile(path.join(directory, `${name}.md`), contents);
+  };
+
+  test('runs a command with its template expanded, on its own agent and model', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await writeCommand(runtime.project, 'hao-review', [
+      '---',
+      'description: Review a file',
+      'agent: plan',
+      'model: deepseek/deepseek-v4-pro',
+      '---',
+      'Review $ARGUMENTS with @README.md',
+      '!`pwd`',
+      'echo-prompt',
+      '',
+    ].join('\n'));
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.execution.succeeded').length > 0);
+
+    const accepted = await v2(runtime, `/session/${session.id}/command`, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'hao-review', text: 'src/app.js' }),
+    });
+    expect(accepted.status).toBe(204);
+
+    const frames = await collected;
+    const expected = [
+      'Review src/app.js with ``` README.md',
+      '# Fixture',
+      '```',
+      '``` sh',
+      '$ pwd',
+      // The shell reports the directory it was started in, which is the real one.
+      await fs.realpath(runtime.project),
+      '```',
+      'echo-prompt',
+    ].join('\n');
+    expect(endedTexts(frames)).toEqual([expected]);
+    expect(ofType(frames, 'session.step.started')[0].data).toMatchObject({
+      agent: 'plan',
+      model: { providerID: 'deepseek', id: 'deepseek-v4-pro' },
+    });
+    // The command's agent and model were this turn's; the session keeps its own.
+    const stored = await fetch(`${runtime.baseUrl}/session/${session.id}`).then((response) => response.json());
+    expect(stored.model).toBeUndefined();
+    expect(stored.agent).toBeUndefined();
+    // The transcript shows what the model was asked, not the command the user typed.
+    const history = await v2(runtime, `/session/${session.id}/message`).then((response) => response.json());
+    expect(history.data.find((message) => message.type === 'user').text).toBe(expected);
+  });
+
+  test('refuses a command it does not have', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await writeCommand(runtime.project, 'hao-empty', '---\ndescription: Nothing\n---\n');
+    const command = (sessionId, body) => v2(runtime, `/session/${sessionId}/command`, { method: 'POST', body: JSON.stringify(body) });
+
+    const unknown = await command(session.id, { name: 'hao-work-test-missing', text: '' });
+    expect(unknown.status).toBe(404);
+    expect(await unknown.json()).toMatchObject({ _tag: 'CommandNotFoundError', name: 'hao-work-test-missing' });
+
+    const empty = await command(session.id, { name: 'hao-empty', text: 'args' });
+    expect(empty.status).toBe(400);
+    expect(await empty.json()).toMatchObject({ _tag: 'InvalidRequestError', message: 'Command hao-empty has no template.' });
+
+    const unnamed = await command(session.id, { text: 'args' });
+    expect(unnamed.status).toBe(400);
+    expect(await unnamed.json()).toMatchObject({ _tag: 'InvalidRequestError' });
+
+    const missingSession = await command('ses_missing', { name: 'hao-empty' });
+    expect(missingSession.status).toBe(404);
+    expect(await missingSession.json()).toMatchObject({ _tag: 'SessionNotFoundError' });
+
+    // None of them ran.
+    const history = await v2(runtime, `/session/${session.id}/message`).then((response) => response.json());
+    expect(history.data).toEqual([]);
+  });
+});
+
+describe('project files and session location', () => {
+  test('finds the project files the composer offers for @', async () => {
+    const runtime = await createRuntime();
+    await fs.mkdir(path.join(runtime.project, 'src'), { recursive: true });
+    await fs.writeFile(path.join(runtime.project, 'src', 'app.js'), '');
+    await fs.writeFile(path.join(runtime.project, 'src', 'readme-notes.md'), '');
+
+    // The SDK sends the directory as `location[directory]` and no header.
+    const viaQuery = await fetch(`${runtime.baseUrl}/api/fs/find?query=readme&location%5Bdirectory%5D=${encodeURIComponent(runtime.project)}`)
+      .then((response) => response.json());
+    expect(viaQuery).toEqual({
+      location: { directory: runtime.project },
+      data: [{ path: 'README.md', type: 'file' }, { path: 'src/readme-notes.md', type: 'file' }],
+    });
+
+    // The app's own client sends the directory as a header.
+    const viaHeader = await v2(runtime, '/fs/find?query=readme&type=file&limit=1').then((response) => response.json());
+    expect(viaHeader.data).toEqual([{ path: 'README.md', type: 'file' }]);
+    expect((await v2(runtime, '/fs/find?query=&type=directory').then((response) => response.json())).data)
+      .toEqual([{ path: 'src', type: 'directory' }]);
+
+    // The app's unprefixed route answers with the bare list.
+    const bare = await fetch(`${runtime.baseUrl}/fs/find?directory=${encodeURIComponent(runtime.project)}&query=app.js`)
+      .then((response) => response.json());
+    expect(bare).toEqual([{ path: 'src/app.js', type: 'file' }]);
+  });
+
+  test('moves a session to another directory and says so in its history', async () => {
+    const runtime = await createRuntime();
+    const session = await createSession(runtime);
+    const target = path.join(path.dirname(runtime.project), 'other-project');
+    await fs.mkdir(target, { recursive: true });
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.moved').length > 0);
+
+    const moved = await v2(runtime, `/session/${session.id}/move`, { method: 'POST', body: JSON.stringify({ directory: target }) });
+    expect(moved.status).toBe(204);
+
+    const [frame] = ofType(await collected, 'session.moved');
+    const { projectID } = frame.data;
+    expect(frame.data).toMatchObject({ sessionID: session.id, location: { directory: target }, projectID: expect.any(String) });
+    const stored = await fetch(`${runtime.baseUrl}/session/${session.id}`).then((response) => response.json());
+    expect(stored.directory).toBe(target);
+    expect(stored.projectID).toBe(projectID);
+
+    const history = await v2(runtime, `/session/${session.id}/message`).then((response) => response.json());
+    expect(history.data).toEqual([{
+      id: expect.any(String),
+      type: 'location-switched',
+      time: { created: expect.any(Number) },
+      location: { directory: target },
+      projectID,
+      previous: { location: { directory: runtime.project } },
+    }]);
+    // The chat derives the message id from the frame that announces the move.
+    expect(frame.id).toBe(`evt_${history.data[0].id.replace(/^msg_/, '')}`);
+
+    const missing = await v2(runtime, `/session/${session.id}/move`, {
+      method: 'POST',
+      body: JSON.stringify({ directory: path.join(target, 'nope') }),
+    });
+    expect(missing.status).toBe(400);
+    expect(await missing.json()).toMatchObject({ _tag: 'InvalidRequestError', message: `Directory not found: ${path.join(target, 'nope')}` });
+    const blank = await v2(runtime, `/session/${session.id}/move`, { method: 'POST', body: '{}' });
+    expect(blank.status).toBe(400);
+    const unknown = await v2(runtime, '/session/ses_missing/move', { method: 'POST', body: JSON.stringify({ directory: target }) });
+    expect(unknown.status).toBe(404);
+    expect(await unknown.json()).toMatchObject({ _tag: 'SessionNotFoundError' });
+  });
+
+  test('runs a moved session in its new directory', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    const target = path.join(path.dirname(runtime.project), 'other-project');
+    await fs.mkdir(target, { recursive: true });
+
+    const stoppedCount = async () => (await fetch(`${runtime.baseUrl}/session/${session.id}/message`).then((response) => response.json()))
+      .filter((record) => record.info.role === 'assistant' && record.info.finish === 'stop').length;
+    const requestCwd = async (text) => {
+      const before = await stoppedCount();
+      expect((await prompt(runtime.baseUrl, runtime.project, session.id, text)).status).toBe(200);
+      const stopped = await waitFor(async () => {
+        const messages = await fetch(`${runtime.baseUrl}/session/${session.id}/message`).then((response) => response.json());
+        const finished = messages.filter((record) => record.info.role === 'assistant' && record.info.finish === 'stop');
+        return finished.length > before ? finished : null;
+      });
+      return JSON.parse(stopped.at(-1).parts.find((part) => part.type === 'text').text);
+    };
+
+    // A session that never moved keeps the SDK's own directory check.
+    expect(await requestCwd('request-cwd')).toEqual({ cwd: runtime.project, allowCwdOverride: false });
+
+    const moved = await v2(runtime, `/session/${session.id}/move`, { method: 'POST', body: JSON.stringify({ directory: target }) });
+    expect(moved.status).toBe(204);
+
+    // A moved session keeps its transcript, so its runs tell the SDK that the
+    // new directory is intended.
+    expect(await requestCwd('request-cwd-moved')).toEqual({ cwd: target, allowCwdOverride: true });
+  });
+});
+
+describe('shell commands', () => {
+  const startShell = (runtime, sessionId, body) => v2(runtime, `/session/${sessionId}/shell`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+
+  const firstShellId = async (runtime) => waitFor(async () => (
+    await v2(runtime, '/shell').then((response) => response.json())).data[0]?.id ?? null);
+
+  test('runs a command, announces its end and serves its output', async () => {
+    const runtime = await createRuntime();
+    const session = await createSession(runtime);
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'shell.exited').length > 0);
+
+    expect((await startShell(runtime, session.id, { id: 'msg_shell_1', command: 'printf hello' })).status).toBe(204);
+
+    const frames = await collected;
+    expect(frames.map((frame) => frame.type)).toEqual(['shell.created', 'session.shell.started', 'session.shell.ended', 'shell.exited']);
+    const shellId = ofType(frames, 'shell.created')[0].data.info.id;
+    expect(ofType(frames, 'shell.created')[0].data.info).toMatchObject({
+      status: 'running',
+      command: 'printf hello',
+      cwd: runtime.project,
+      metadata: { sessionID: session.id },
+    });
+    // The chat derives the message id from the frame that announces the command.
+    expect(ofType(frames, 'session.shell.started')[0].id).toBe('evt_shell_1');
+    expect(ofType(frames, 'session.shell.ended')[0].data).toMatchObject({ sessionID: session.id, output: 'hello' });
+    expect(ofType(frames, 'shell.exited')[0].data).toEqual({ id: shellId, status: 'exited', exit: 0 });
+
+    const listed = await v2(runtime, '/shell').then((response) => response.json());
+    expect(listed.location.directory).toBe(runtime.project);
+    expect(listed.data).toEqual([expect.objectContaining({ id: shellId, status: 'exited', exit: 0 })]);
+    expect((await v2(runtime, `/shell/${shellId}`).then((response) => response.json())).data).toMatchObject({ id: shellId, status: 'exited' });
+    const output = await v2(runtime, `/shell/${shellId}/output?cursor=0`).then((response) => response.json());
+    expect(output.data).toEqual({ output: 'hello', cursor: 5, size: 5, truncated: false });
+
+    const history = await v2(runtime, `/session/${session.id}/message`).then((response) => response.json());
+    expect(history.data).toEqual([{
+      id: 'msg_shell_1',
+      type: 'shell',
+      time: { created: expect.any(Number), completed: expect.any(Number) },
+      shellID: shellId,
+      command: 'printf hello',
+      status: 'exited',
+      exit: 0,
+      output: 'hello',
+    }]);
+
+    const removalStream = await openStream(runtime);
+    const removal = readSseEvents(removalStream, (collectedFrames) => ofType(collectedFrames, 'shell.deleted').length > 0);
+    expect((await v2(runtime, `/shell/${shellId}`, { method: 'DELETE' })).status).toBe(204);
+    expect(ofType(await removal, 'shell.deleted')[0].data).toEqual({ id: shellId });
+    expect((await v2(runtime, `/shell/${shellId}`)).status).toBe(404);
+    expect((await v2(runtime, `/shell/${shellId}/output`)).status).toBe(404);
+    expect((await v2(runtime, `/shell/${shellId}`, { method: 'DELETE' })).status).toBe(404);
+    expect((await v2(runtime, '/shell').then((response) => response.json())).data).toEqual([]);
+  });
+
+  test('removing a running command reports its stop before its removal', async () => {
+    const runtime = await createRuntime();
+    const session = await createSession(runtime);
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'shell.deleted').length > 0);
+
+    expect((await startShell(runtime, session.id, { command: 'sleep 30' })).status).toBe(204);
+    const shellId = await firstShellId(runtime);
+    expect((await v2(runtime, `/shell/${shellId}/output?cursor=0`).then((response) => response.json())).data)
+      .toEqual({ output: '', cursor: 0, size: 0, truncated: false });
+
+    expect((await v2(runtime, `/shell/${shellId}`, { method: 'DELETE' })).status).toBe(204);
+
+    const frames = await collected;
+    expect(frames.map((frame) => frame.type)).toEqual(['shell.created', 'session.shell.started', 'session.shell.ended', 'shell.exited', 'shell.deleted']);
+    expect(ofType(frames, 'shell.exited')[0].data).toEqual({ id: shellId, status: 'killed' });
+    const history = await v2(runtime, `/session/${session.id}/message`).then((response) => response.json());
+    expect(history.data[0]).toMatchObject({ type: 'shell', shellID: shellId, status: 'killed', output: '' });
+  });
+
+  test('stopping a turn removes the commands that turn was running', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'shell.deleted').length > 0);
+
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'wait')).status).toBe(200);
+    await waitFor(async () => runtime.runtime.supervisor.isRunning(session.id));
+    expect((await startShell(runtime, session.id, { command: 'sleep 30' })).status).toBe(204);
+
+    const aborted = await fetch(`${runtime.baseUrl}/session/${session.id}/abort`, { method: 'POST' });
+    expect(await aborted.json()).toBe(true);
+
+    const frames = await collected;
+    expect(ofType(frames, 'shell.exited')[0].data).toMatchObject({ status: 'killed' });
+    expect(ofType(frames, 'shell.deleted')).toHaveLength(1);
+    expect((await v2(runtime, '/shell').then((response) => response.json())).data).toEqual([]);
+  });
+
+  test('deleting a session stops the commands it started', async () => {
+    const runtime = await createRuntime();
+    const session = await createSession(runtime);
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'shell.deleted').length > 0);
+
+    expect((await startShell(runtime, session.id, { command: 'sleep 30' })).status).toBe(204);
+    expect((await fetch(`${runtime.baseUrl}/session/${session.id}`, { method: 'DELETE' })).status).toBe(200);
+
+    expect(ofType(await collected, 'shell.deleted')).toHaveLength(1);
+    expect((await v2(runtime, '/shell').then((response) => response.json())).data).toEqual([]);
+  });
+
+  test('refuses a command it cannot start', async () => {
+    const runtime = await createRuntime();
+    const session = await createSession(runtime);
+
+    const blank = await startShell(runtime, session.id, { command: '   ' });
+    expect(blank.status).toBe(400);
+    expect(await blank.json()).toMatchObject({ _tag: 'InvalidRequestError' });
+    const missing = await startShell(runtime, 'ses_missing', { command: 'pwd' });
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toMatchObject({ _tag: 'SessionNotFoundError' });
+    expect((await v2(runtime, '/shell').then((response) => response.json())).data).toEqual([]);
+  });
+});
+
+describe('manual compaction', () => {
+  const compact = (runtime, sessionId) => v2(runtime, `/session/${sessionId}/compact`, {
+    method: 'POST',
+    body: '{}',
+  });
+
+  const history = async (runtime, sessionId) => (
+    await v2(runtime, `/session/${sessionId}/message`).then((response) => response.json())).data;
+
+  const storedSession = (runtime, sessionId) => runtime.runtime.store.getSession(sessionId);
+
+  test('summarizes the turns since the last checkpoint and seeds the next engine session', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await finishedTurn(runtime, session.id, 'first question');
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.compaction.ended').length > 0);
+
+    const response = await compact(runtime, session.id);
+    expect(response.status).toBe(200);
+    const item = (await response.json()).data;
+    expect(item.type).toBe('compaction');
+    expect(item.delivery).toBe('queue');
+    expect(item.sessionID).toBe(session.id);
+    expect(item.id).toMatch(/^msg_/);
+
+    const frames = await collected;
+    const started = ofType(frames, 'session.compaction.started');
+    expect(started).toHaveLength(1);
+    expect(started[0].data).toEqual({ sessionID: session.id, reason: 'manual', inputID: item.id });
+    expect(ofType(frames, 'session.compaction.delta').map((frame) => frame.data.text).join('')).toBe('Summary text.');
+    const ended = ofType(frames, 'session.compaction.ended');
+    expect(ended).toHaveLength(1);
+    // The chat settles the record the start announced, so the end names the same message.
+    expect(ended[0].id).toBe(`evt_${item.id.replace(/^msg_/, '')}`);
+    expect(ended[0].data.text).toBe('Summary text.');
+    expect(ended[0].data.model).toEqual({ providerID: 'deepseek', id: 'deepseek-v4-flash' });
+    expect(ended[0].data.cost).toBe(0.0005);
+    expect(ended[0].data.tokens).toEqual({ input: 11, output: 3, reasoning: 0, cache: { read: 0, write: 0 } });
+
+    const records = await history(runtime, session.id);
+    expect(records.map((record) => record.type)).toEqual(['user', 'assistant', 'compaction']);
+    expect(records[2].id).toBe(item.id);
+    expect(records[2].status).toBe('completed');
+    expect(records[2].summary).toBe('Summary text.');
+
+    const compacted = await storedSession(runtime, session.id);
+    expect(compacted.metadata._fe_haocodeSessionId).toBeUndefined();
+    expect(compacted.metadata._fe_compactionSeed).toContain('Summary text.');
+    expect(compacted.metadata._fe_compactionSeed).toContain('- first question');
+    expect(compacted.cost).toBeCloseTo(0.0025, 6);
+
+    // Nothing was said since the checkpoint, so there is nothing left to summarize.
+    const again = await compact(runtime, session.id);
+    expect(again.status).toBe(400);
+    expect(await again.json()).toMatchObject({ _tag: 'InvalidRequestError' });
+
+    // The next turn starts a new engine session from the seed and takes the seed with it.
+    const resumedStream = await openStream(runtime);
+    const resumed = readSseEvents(resumedStream, (collectedFrames) => (
+      ofType(collectedFrames, 'session.execution.succeeded').length > 0));
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'echo-prompt')).status).toBe(200);
+    await resumed;
+    const echoed = (await fetch(`${runtime.baseUrl}/session/${session.id}/message`).then((item) => item.json())).at(-1);
+    expect(textOf(echoed)).toBe(`${compacted.metadata._fe_compactionSeed}\n\necho-prompt`);
+    const afterRun = await storedSession(runtime, session.id);
+    expect(afterRun.metadata._fe_haocodeSessionId).toBe('hao_echo');
+    expect(afterRun.metadata._fe_compactionSeed).toBeUndefined();
+  });
+
+  test('asks the session model for the summary in a run without tools or history', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await finishedTurn(runtime, session.id, 'compact-probe');
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.compaction.ended').length > 0);
+
+    expect((await compact(runtime, session.id)).status).toBe(200);
+
+    const ended = ofType(await collected, 'session.compaction.ended')[0];
+    const probe = JSON.parse(ended.data.text);
+    expect(probe.allowedTools).toEqual([]);
+    expect(probe.maxTurns).toBe(1);
+    expect(probe.hitlMode).toBe('auto');
+    expect(probe.haocodeSessionId).toBeNull();
+    expect(probe.mcpSettingsPath).toBeNull();
+    expect(probe.maxTokens).toBe(16000);
+    expect(probe.model).toBe('deepseek-v4-flash');
+    expect(probe.prompt).toContain('### user\ncompact-probe');
+    expect(probe.prompt).toContain('[tool Read input: {"file_path":"README.md"}]');
+    expect(probe.prompt).toContain('[tool output: # Fixture]');
+  });
+
+  test('leaves the oldest turns out when the transcript does not fit the model window', async () => {
+    const runtime = await createRuntime({
+      modelsMetadataLoader: async () => ({
+        metadata: {
+          deepseek: {
+            id: 'deepseek',
+            models: { 'deepseek-v4-flash': { limit: { context: 2000, output: 400 } } },
+          },
+        },
+      }),
+    });
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    const filler = (index) => `turn ${index} ${'x'.repeat(3000)}`;
+    await runtime.runtime.store.mutate((state) => {
+      state.messages[session.id] = Array.from({ length: 8 }, (_, index) => ({
+        info: { id: `msg_user_${index}`, sessionID: session.id, role: 'user', time: { created: index + 1 } },
+        parts: [{ type: 'text', text: index === 7 ? `compact-probe ${filler(index)}` : filler(index) }],
+      }));
+    });
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.compaction.ended').length > 0);
+
+    expect((await compact(runtime, session.id)).status).toBe(200);
+
+    const ended = ofType(await collected, 'session.compaction.ended')[0];
+    const probe = JSON.parse(ended.data.text);
+    expect(probe.maxTokens).toBe(400);
+    expect(probe.prompt).toContain('### user\ncompact-probe turn 7');
+    expect(probe.prompt).not.toContain('### user\nturn 0');
+    expect(probe.prompt).toMatch(/The oldest \d+ message\(s\) are left out/);
+    expect(probe.prompt).toContain('[… truncated …]');
+  });
+
+  test('records a failed summary and leaves the session as it was', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await finishedTurn(runtime, session.id, 'compact-fail');
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.compaction.failed').length > 0);
+
+    expect((await compact(runtime, session.id)).status).toBe(200);
+
+    const frames = await collected;
+    expect(ofType(frames, 'session.compaction.ended')).toHaveLength(0);
+    expect(ofType(frames, 'session.compaction.delta').map((frame) => frame.data.text).join('')).toBe('partial ');
+    const failed = ofType(frames, 'session.compaction.failed');
+    expect(failed).toHaveLength(1);
+    expect(failed[0].data.sessionID).toBe(session.id);
+    expect(failed[0].data.reason).toBe('manual');
+    expect(failed[0].data.inputID).toMatch(/^msg_/);
+    expect(failed[0].data.error).toEqual({ type: 'UnknownError', message: 'summarizer failed' });
+
+    await waitFor(async () => !(await runtime.runtime.store.getStatus())[session.id]);
+    const records = await history(runtime, session.id);
+    expect(records.map((record) => record.type)).toEqual(['user', 'assistant', 'compaction']);
+    expect(records[2].status).toBe('failed');
+    expect(records[2].summary).toBe('');
+    expect(records[2].error).toEqual({ type: 'UnknownError', message: 'summarizer failed' });
+    const stored = await storedSession(runtime, session.id);
+    expect(stored.metadata._fe_haocodeSessionId).toBe('hao_1');
+    expect(stored.metadata._fe_compactionSeed).toBeUndefined();
+  });
+
+  test('treats an empty answer as a failed summary', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await finishedTurn(runtime, session.id, 'compact-empty');
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.compaction.failed').length > 0);
+
+    expect((await compact(runtime, session.id)).status).toBe(200);
+
+    const failed = ofType(await collected, 'session.compaction.failed');
+    expect(failed).toHaveLength(1);
+    expect(failed[0].data.error).toEqual({ type: 'UnknownError', message: 'The model returned no summary.' });
+  });
+
+  test('refuses a session it cannot summarize', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const empty = await createSession(runtime);
+    const nothing = await compact(runtime, empty.id);
+    expect(nothing.status).toBe(400);
+    expect(await nothing.json()).toMatchObject({ _tag: 'InvalidRequestError' });
+
+    const missing = await compact(runtime, 'ses_missing');
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toMatchObject({ _tag: 'SessionNotFoundError' });
+
+    const running = await createSession(runtime);
+    expect((await prompt(runtime.baseUrl, runtime.project, running.id, 'wait')).status).toBe(200);
+    await waitFor(async () => runtime.runtime.supervisor.isRunning(running.id));
+    const busy = await compact(runtime, running.id);
+    expect(busy.status).toBe(409);
+    expect(await busy.json()).toMatchObject({ _tag: 'SessionBusyError' });
+    expect(await (await fetch(`${runtime.baseUrl}/session/${running.id}/abort`, { method: 'POST' })).json()).toBe(true);
+
+    const deciding = await createSession(runtime);
+    expect((await prompt(runtime.baseUrl, runtime.project, deciding.id, 'interrupt')).status).toBe(200);
+    await waitFor(async () => (await fetch(`${runtime.baseUrl}/permission`).then((item) => item.json()))[0] ?? null);
+    const pending = await compact(runtime, deciding.id);
+    expect(pending.status).toBe(409);
+    expect(await pending.json()).toMatchObject({ _tag: 'SessionBusyError' });
+  });
+
+  test('refuses to summarize without a provider key', async () => {
+    const savedKey = process.env.DEEPSEEK_API_KEY;
+    delete process.env.DEEPSEEK_API_KEY;
+    try {
+      const runtime = await createRuntime();
+      const session = await createSession(runtime);
+      await runtime.runtime.store.mutate((state) => {
+        state.messages[session.id] = [{
+          info: { id: 'msg_user_1', sessionID: session.id, role: 'user', time: { created: 1 } },
+          parts: [{ type: 'text', text: 'hello' }],
+        }];
+      });
+
+      const refused = await compact(runtime, session.id);
+      expect(refused.status).toBe(401);
+      expect(await refused.json()).toMatchObject({ _tag: 'UnauthorizedError' });
+    } finally {
+      if (savedKey === undefined) delete process.env.DEEPSEEK_API_KEY;
+      else process.env.DEEPSEEK_API_KEY = savedKey;
+    }
+  });
+
+  test('stops a summary that is still running and refuses a second one', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await finishedTurn(runtime, session.id, 'compact-wait');
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.compaction.failed').length > 0);
+
+    expect((await compact(runtime, session.id)).status).toBe(200);
+    const second = await compact(runtime, session.id);
+    expect(second.status).toBe(409);
+    expect(await second.json()).toMatchObject({ _tag: 'SessionBusyError' });
+    await waitFor(async () => (await runtime.runtime.store.getStatus())[session.id]?.type === 'busy');
+
+    const aborted = await fetch(`${runtime.baseUrl}/session/${session.id}/abort`, { method: 'POST' });
+    expect(await aborted.json()).toBe(true);
+
+    const frames = await collected;
+    expect(ofType(frames, 'session.compaction.ended')).toHaveLength(0);
+    const failed = ofType(frames, 'session.compaction.failed');
+    expect(failed).toHaveLength(1);
+    expect(failed[0].data.error).toEqual({ type: 'aborted', message: 'Compaction was stopped.' });
+    await waitFor(async () => !(await runtime.runtime.store.getStatus())[session.id]);
+    const records = await history(runtime, session.id);
+    expect(records.at(-1).status).toBe('failed');
+    expect(records.at(-1).error).toEqual({ type: 'aborted', message: 'Compaction was stopped.' });
+    const stored = await storedSession(runtime, session.id);
+    expect(stored.metadata._fe_haocodeSessionId).toBe('hao_1');
+    expect(stored.metadata._fe_compactionSeed).toBeUndefined();
+  });
+
+  test('runs a prompt that arrived during a summary after it, with the seed', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await finishedTurn(runtime, session.id, 'compact-slow');
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.execution.succeeded').length > 0);
+
+    expect((await compact(runtime, session.id)).status).toBe(200);
+    await waitFor(async () => runtime.runtime.supervisor.isRunning(`${session.id}-compact`));
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'echo-prompt')).status).toBe(200);
+
+    const frames = await collected;
+    expect(ofType(frames, 'session.compaction.ended')).toHaveLength(1);
+    const records = await fetch(`${runtime.baseUrl}/session/${session.id}/message`).then((item) => item.json());
+    expect(records.map((record) => record.info.role)).toEqual(['user', 'assistant', 'compaction', 'user', 'assistant']);
+    const text = textOf(records.at(-1));
+    expect(text).toContain('slow summary');
+    expect(text.endsWith('\n\necho-prompt')).toBe(true);
+    const stored = await storedSession(runtime, session.id);
+    expect(stored.metadata._fe_haocodeSessionId).toBe('hao_echo');
+    expect(stored.metadata._fe_compactionSeed).toBeUndefined();
+  });
+
+  test('refuses a conversation that does not fit the model window', async () => {
+    const runtime = await createRuntime({
+      modelsMetadataLoader: async () => ({
+        metadata: {
+          deepseek: {
+            id: 'deepseek',
+            models: { 'deepseek-v4-flash': { limit: { context: 200, output: 50 } } },
+          },
+        },
+      }),
+    });
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await finishedTurn(runtime, session.id, 'first question');
+
+    const refused = await compact(runtime, session.id);
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toMatchObject({ _tag: 'InvalidRequestError' });
+
+    // Nothing was started, so the history and the engine session are as they were.
+    const records = await history(runtime, session.id);
+    expect(records.map((record) => record.type)).toEqual(['user', 'assistant']);
+    const stored = await storedSession(runtime, session.id);
+    expect(stored.metadata._fe_haocodeSessionId).toBe('hao_1');
+    expect(stored.metadata._fe_compactionSeed).toBeUndefined();
+  });
+
+  test('stops a summary the moment the route accepted it', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await finishedTurn(runtime, session.id, 'compact-wait');
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.compaction.failed').length > 0);
+
+    expect((await compact(runtime, session.id)).status).toBe(200);
+    // No wait for the summary worker: a stop that lands before the worker
+    // exists has to reach the compaction all the same.
+    const aborted = await fetch(`${runtime.baseUrl}/session/${session.id}/abort`, { method: 'POST' });
+    expect(await aborted.json()).toBe(true);
+
+    const failed = ofType(await collected, 'session.compaction.failed');
+    expect(failed).toHaveLength(1);
+    expect(failed[0].data.error).toEqual({ type: 'aborted', message: 'Compaction was stopped.' });
+    await waitFor(async () => !(await runtime.runtime.store.getStatus())[session.id]);
+    const records = await history(runtime, session.id);
+    expect(records.at(-1).status).toBe('failed');
+    const stored = await storedSession(runtime, session.id);
+    expect(stored.metadata._fe_haocodeSessionId).toBe('hao_1');
+    expect(stored.metadata._fe_compactionSeed).toBeUndefined();
+  });
+
+  test('keeps every frame of a compaction in the directory it was admitted in', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await finishedTurn(runtime, session.id, 'compact-slow');
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.compaction.ended').length > 0);
+
+    expect((await compact(runtime, session.id)).status).toBe(200);
+    await waitFor(async () => runtime.runtime.supervisor.isRunning(`${session.id}-compact`));
+    const target = path.join(path.dirname(runtime.project), 'other-project');
+    await fs.mkdir(target, { recursive: true });
+    const moved = await v2(runtime, `/session/${session.id}/move`, { method: 'POST', body: JSON.stringify({ directory: target }) });
+    expect(moved.status).toBe(204);
+
+    const frames = await collected;
+    expect(ofType(frames, 'session.moved')).toHaveLength(1);
+    expect(ofType(frames, 'session.compaction.started')).toHaveLength(1);
+    expect(ofType(frames, 'session.compaction.ended')).toHaveLength(1);
+  });
+});
+
+describe('session revert staging and commit', () => {
+  const stage = (runtime, sessionId, messageID) => v2(runtime, `/session/${sessionId}/revert/stage`, {
+    method: 'POST',
+    body: JSON.stringify({ messageID, files: true }),
+  });
+  const clear = (runtime, sessionId) => v2(runtime, `/session/${sessionId}/revert`, { method: 'DELETE' });
+  const commit = (runtime, sessionId) => v2(runtime, `/session/${sessionId}/revert/commit`, { method: 'POST', body: '{}' });
+  const compact = (runtime, sessionId) => v2(runtime, `/session/${sessionId}/compact`, { method: 'POST', body: '{}' });
+
+  const records = (runtime, sessionId) => fetch(`${runtime.baseUrl}/session/${sessionId}/message`).then((item) => item.json());
+  const ids = (list) => list.map((record) => record.info.id);
+  const storedSession = (runtime, sessionId) => runtime.runtime.store.getSession(sessionId);
+  const idle = (runtime, sessionId) => waitFor(async () => !(await runtime.runtime.store.getStatus())[sessionId]);
+  const abort = (runtime, sessionId) => fetch(`${runtime.baseUrl}/session/${sessionId}/abort`, { method: 'POST' });
+
+  test('stages a revert, commits it, and starts the next turn from the conversation that is left', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await finishedTurn(runtime, session.id, 'first question');
+    await finishedTurn(runtime, session.id, 'second question');
+    const before = await records(runtime, session.id);
+    expect(before.map((record) => record.info.role)).toEqual(['user', 'assistant', 'user', 'assistant']);
+    const boundary = before[2].info.id;
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.revert.committed').length > 0);
+
+    const staged = await stage(runtime, session.id, boundary);
+    expect(staged.status).toBe(200);
+    expect((await staged.json()).data).toEqual({ messageID: boundary });
+    expect((await storedSession(runtime, session.id)).revert).toEqual({ messageID: boundary });
+
+    const committed = await commit(runtime, session.id);
+    expect(committed.status).toBe(204);
+
+    // A repeated commit after a lost response finds nothing staged and cuts no more.
+    const again = await commit(runtime, session.id);
+    expect(again.status).toBe(409);
+    expect(await again.json()).toMatchObject({ _tag: 'ConflictError' });
+
+    const frames = await collected;
+    const stagedFrames = ofType(frames, 'session.revert.staged');
+    expect(stagedFrames).toHaveLength(1);
+    expect(stagedFrames[0].data).toEqual({ sessionID: session.id, revert: { messageID: boundary } });
+    const committedFrames = ofType(frames, 'session.revert.committed');
+    expect(committedFrames).toHaveLength(1);
+    expect(committedFrames[0].data).toEqual({ sessionID: session.id, to: boundary });
+
+    expect(ids(await records(runtime, session.id))).toEqual([before[0].info.id, before[1].info.id]);
+    const cut = await storedSession(runtime, session.id);
+    expect(cut.revert).toBeUndefined();
+    expect(cut.metadata._fe_haocodeSessionId).toBeUndefined();
+    expect(cut.metadata._fe_compactionSeed).toContain('### user\nfirst question');
+    expect(cut.metadata._fe_compactionSeed).not.toContain('second question');
+
+    // The next turn runs in a fresh engine session and carries the seed.
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'echo-prompt')).status).toBe(200);
+    const echoed = await waitFor(async () => {
+      const list = await records(runtime, session.id);
+      return list.length === 4 && list.at(-1).info.finish === 'stop' ? list.at(-1) : null;
+    });
+    expect(textOf(echoed)).toBe(`${cut.metadata._fe_compactionSeed}\n\necho-prompt`);
+    const resumed = await storedSession(runtime, session.id);
+    expect(resumed.metadata._fe_haocodeSessionId).toBe('hao_echo');
+    expect(resumed.metadata._fe_compactionSeed).toBeUndefined();
+  });
+
+  test('clears a staged revert, keeps the history, and answers a second clear the same way', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await finishedTurn(runtime, session.id, 'first question');
+    const before = await records(runtime, session.id);
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.revert.cleared').length > 0);
+
+    expect((await stage(runtime, session.id, before[0].info.id)).status).toBe(200);
+    expect((await clear(runtime, session.id)).status).toBe(204);
+
+    const frames = await collected;
+    const cleared = ofType(frames, 'session.revert.cleared');
+    expect(cleared).toHaveLength(1);
+    expect(cleared[0].data).toEqual({ sessionID: session.id });
+    const stored = await storedSession(runtime, session.id);
+    expect(stored.revert).toBeUndefined();
+    expect(stored.metadata._fe_haocodeSessionId).toBe('hao_1');
+    expect(stored.metadata._fe_compactionSeed).toBeUndefined();
+    expect(ids(await records(runtime, session.id))).toEqual(ids(before));
+
+    // Nothing is staged any more, so a second clear announces nothing.
+    const later = await openStream(runtime);
+    const afterSecond = readSseEvents(later, (frames) => ofType(frames, 'session.execution.succeeded').length > 0);
+    expect((await clear(runtime, session.id)).status).toBe(204);
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'after clear')).status).toBe(200);
+    expect(ofType(await afterSecond, 'session.revert.cleared')).toHaveLength(0);
+
+    const missing = await clear(runtime, 'ses_missing');
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toMatchObject({ _tag: 'SessionNotFoundError' });
+  });
+
+  test('refuses a stage and a commit that do not line up', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await finishedTurn(runtime, session.id, 'first question');
+    const before = await records(runtime, session.id);
+
+    const unknownSession = await stage(runtime, 'ses_missing', before[0].info.id);
+    expect(unknownSession.status).toBe(404);
+    expect(await unknownSession.json()).toMatchObject({ _tag: 'SessionNotFoundError' });
+
+    const unknownMessage = await stage(runtime, session.id, 'msg_nope');
+    expect(unknownMessage.status).toBe(400);
+    expect(await unknownMessage.json()).toMatchObject({ _tag: 'InvalidRequestError' });
+    expect((await stage(runtime, session.id, '')).status).toBe(400);
+
+    const nothingStaged = await commit(runtime, session.id);
+    expect(nothingStaged.status).toBe(409);
+    expect(await nothingStaged.json()).toMatchObject({ _tag: 'ConflictError' });
+    const unknownCommit = await commit(runtime, 'ses_missing');
+    expect(unknownCommit.status).toBe(404);
+    expect(await unknownCommit.json()).toMatchObject({ _tag: 'SessionNotFoundError' });
+
+    // A boundary another client removed is a conflict, not a cut at nothing.
+    expect((await stage(runtime, session.id, before[0].info.id)).status).toBe(200);
+    await runtime.runtime.store.mutate((state) => { state.messages[session.id].shift(); });
+    const gone = await commit(runtime, session.id);
+    expect(gone.status).toBe(409);
+    expect(await gone.json()).toMatchObject({ _tag: 'ConflictError' });
+
+    const stored = await storedSession(runtime, session.id);
+    expect(stored.revert).toEqual({ messageID: before[0].info.id });
+    expect(stored.metadata._fe_haocodeSessionId).toBe('hao_1');
+    expect(stored.metadata._fe_compactionSeed).toBeUndefined();
+  });
+
+  test('refuses a commit while the session is running, summarizing, or waiting for a decision', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+
+    const running = await createSession(runtime);
+    await finishedTurn(runtime, running.id, 'first question');
+    const runningBefore = await records(runtime, running.id);
+    expect((await prompt(runtime.baseUrl, runtime.project, running.id, 'wait')).status).toBe(200);
+    await waitFor(async () => runtime.runtime.supervisor.isRunning(running.id));
+    // Staging only records a marker, so a run in flight does not stop it.
+    expect((await stage(runtime, running.id, runningBefore[0].info.id)).status).toBe(200);
+    const duringRun = await commit(runtime, running.id);
+    expect(duringRun.status).toBe(409);
+    expect(await duringRun.json()).toMatchObject({ _tag: 'SessionBusyError' });
+    expect((await abort(runtime, running.id)).status).toBe(200);
+    await idle(runtime, running.id);
+
+    const summarizing = await createSession(runtime);
+    await finishedTurn(runtime, summarizing.id, 'compact-wait');
+    const summarizingBefore = await records(runtime, summarizing.id);
+    expect((await stage(runtime, summarizing.id, summarizingBefore[0].info.id)).status).toBe(200);
+    expect((await compact(runtime, summarizing.id)).status).toBe(200);
+    const duringSummary = await commit(runtime, summarizing.id);
+    expect(duringSummary.status).toBe(409);
+    expect(await duringSummary.json()).toMatchObject({ _tag: 'SessionBusyError' });
+    expect((await abort(runtime, summarizing.id)).status).toBe(200);
+    await idle(runtime, summarizing.id);
+
+    const deciding = await createSession(runtime);
+    await finishedTurn(runtime, deciding.id, 'first question');
+    expect((await prompt(runtime.baseUrl, runtime.project, deciding.id, 'interrupt')).status).toBe(200);
+    await waitFor(async () => (await fetch(`${runtime.baseUrl}/permission`).then((item) => item.json()))[0] ?? null);
+    const decidingBefore = await records(runtime, deciding.id);
+    expect((await stage(runtime, deciding.id, decidingBefore[0].info.id)).status).toBe(200);
+    const duringDecision = await commit(runtime, deciding.id);
+    expect(duringDecision.status).toBe(409);
+    expect(await duringDecision.json()).toMatchObject({ _tag: 'SessionBusyError' });
+
+    // None of the refusals cut anything.
+    expect(ids(await records(runtime, deciding.id))).toEqual(ids(decidingBefore));
+    expect((await storedSession(runtime, deciding.id)).revert).toEqual({ messageID: decidingBefore[0].info.id });
+  });
+
+  test('commits a staged revert when a plain prompt arrives', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await finishedTurn(runtime, session.id, 'first question');
+    await finishedTurn(runtime, session.id, 'second question');
+    const before = await records(runtime, session.id);
+    const boundary = before[2].info.id;
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.revert.committed').length > 0);
+    expect((await stage(runtime, session.id, boundary)).status).toBe(200);
+
+    // The client commits before context it admits ahead of a prompt. A plain
+    // prompt leaves the commit to the server.
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'echo-prompt')).status).toBe(200);
+
+    const frames = await collected;
+    expect(ofType(frames, 'session.revert.committed').map((frame) => frame.data)).toEqual([{ sessionID: session.id, to: boundary }]);
+    const after = await waitFor(async () => {
+      const list = await records(runtime, session.id);
+      return list.length === 4 && list.at(-1).info.finish === 'stop' ? list : null;
+    });
+    expect(ids(after)).toEqual([before[0].info.id, before[1].info.id, 'msg_user_echo-prompt', after[3].info.id]);
+    const answer = textOf(after[3]);
+    expect(answer.startsWith('The user rolled this conversation back')).toBe(true);
+    expect(answer).toContain('### user\nfirst question');
+    expect(answer.endsWith('\n\necho-prompt')).toBe(true);
+    const stored = await storedSession(runtime, session.id);
+    expect(stored.revert).toBeUndefined();
+    expect(stored.metadata._fe_haocodeSessionId).toBe('hao_echo');
+    expect(stored.metadata._fe_compactionSeed).toBeUndefined();
+  });
+
+  test('lets a prompt through when another client cleared the marker first', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await finishedTurn(runtime, session.id, 'first question');
+    const before = await records(runtime, session.id);
+    expect((await stage(runtime, session.id, before[0].info.id)).status).toBe(200);
+
+    // The clear lands after the prompt read the session and before the commit
+    // looks at it, which is the window a second client opens.
+    const { store } = runtime.runtime;
+    const readSession = store.getSession.bind(store);
+    store.getSession = async (sessionId) => {
+      const snapshot = await readSession(sessionId);
+      if (snapshot?.revert) {
+        await store.mutate((state) => {
+          const stored = state.sessions.find((item) => item.id === sessionId);
+          if (stored) delete stored.revert;
+        });
+      }
+      return snapshot;
+    };
+
+    expect((await prompt(runtime.baseUrl, runtime.project, session.id, 'echo-prompt')).status).toBe(200);
+    const after = await waitFor(async () => {
+      const list = await records(runtime, session.id);
+      return list.length === 4 && list.at(-1).info.finish === 'stop' ? list : null;
+    });
+    // An ordinary turn: nothing was cut, no seed went in, and the engine went on.
+    expect(ids(after)).toEqual([...ids(before), 'msg_user_echo-prompt', after[3].info.id]);
+    expect(textOf(after[3])).toBe('echo-prompt');
+    const stored = await storedSession(runtime, session.id);
+    expect(stored.revert).toBeUndefined();
+    expect(stored.metadata._fe_compactionSeed).toBeUndefined();
+    expect(stored.metadata._fe_haocodeSessionId).toBe('hao_echo');
+  });
+
+  test('commits a staged revert when a command arrives', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await finishedTurn(runtime, session.id, 'first question');
+    await finishedTurn(runtime, session.id, 'second question');
+    const before = await records(runtime, session.id);
+    await fs.mkdir(path.join(runtime.project, '.opencode', 'commands'), { recursive: true });
+    await fs.writeFile(path.join(runtime.project, '.opencode', 'commands', 'hao-echo.md'), 'echo-prompt\n');
+    expect((await stage(runtime, session.id, before[2].info.id)).status).toBe(200);
+
+    const accepted = await v2(runtime, `/session/${session.id}/command`, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'hao-echo', text: '' }),
+    });
+    expect(accepted.status).toBe(204);
+
+    const after = await waitFor(async () => {
+      const list = await records(runtime, session.id);
+      return list.length === 4 && list.at(-1).info.finish === 'stop' ? list : null;
+    });
+    expect(ids(after)).toEqual([before[0].info.id, before[1].info.id, after[2].info.id, after[3].info.id]);
+    const answer = textOf(after[3]);
+    expect(answer.startsWith('The user rolled this conversation back')).toBe(true);
+    expect(answer).toContain('### user\nfirst question');
+    expect(answer.endsWith('\n\necho-prompt')).toBe(true);
+    expect((await storedSession(runtime, session.id)).revert).toBeUndefined();
+  });
+
+  test('keeps a staged revert when a prompt is refused', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await finishedTurn(runtime, session.id, 'first question');
+    const before = await records(runtime, session.id);
+    expect((await stage(runtime, session.id, before[0].info.id)).status).toBe(200);
+
+    const empty = await fetch(`${runtime.baseUrl}/session/${session.id}/prompt_async?directory=${encodeURIComponent(runtime.project)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parts: [] }),
+    });
+    expect(empty.status).toBe(400);
+    expect((await storedSession(runtime, session.id)).revert).toEqual({ messageID: before[0].info.id });
+
+    // A run in flight refuses the commit, so the prompt is refused with it.
+    const running = await createSession(runtime);
+    await finishedTurn(runtime, running.id, 'first question');
+    const runningBefore = await records(runtime, running.id);
+    expect((await prompt(runtime.baseUrl, runtime.project, running.id, 'wait')).status).toBe(200);
+    await waitFor(async () => runtime.runtime.supervisor.isRunning(running.id));
+    expect((await stage(runtime, running.id, runningBefore[0].info.id)).status).toBe(200);
+    const runningNow = await records(runtime, running.id);
+    const refused = await v2(runtime, `/session/${running.id}/prompt`, {
+      method: 'POST',
+      body: JSON.stringify({ id: 'msg_user_echo-prompt', text: 'echo-prompt', delivery: 'queue' }),
+    });
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ _tag: 'SessionBusyError' });
+    expect((await storedSession(runtime, running.id)).revert).toEqual({ messageID: runningBefore[0].info.id });
+    expect(ids(await records(runtime, running.id))).toEqual(ids(runningNow));
+    expect((await abort(runtime, running.id)).status).toBe(200);
+    await idle(runtime, running.id);
+  });
+
+  test('rebuilds the seed from the last checkpoint and the turns after it', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await finishedTurn(runtime, session.id, 'before the checkpoint');
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.compaction.ended').length > 0);
+    expect((await compact(runtime, session.id)).status).toBe(200);
+    await collected;
+    await idle(runtime, session.id);
+    await finishedTurn(runtime, session.id, 'after the checkpoint');
+    await finishedTurn(runtime, session.id, 'the reverted turn');
+    const before = await records(runtime, session.id);
+    expect(before.map((record) => record.info.role))
+      .toEqual(['user', 'assistant', 'compaction', 'user', 'assistant', 'user', 'assistant']);
+
+    expect((await stage(runtime, session.id, before[5].info.id)).status).toBe(200);
+    expect((await commit(runtime, session.id)).status).toBe(204);
+
+    const seed = (await storedSession(runtime, session.id)).metadata._fe_compactionSeed;
+    expect(seed).toContain('Summary of the conversation before this point:\nSummary text.');
+    expect(seed).toContain('### user\nafter the checkpoint');
+    expect(seed).not.toContain('the reverted turn');
+  });
+
+  test('leaves the oldest turns out of the seed and says how many', async () => {
+    // A window too small for four turns, so the seed keeps the newest ones.
+    const runtime = await createRuntime({
+      modelsMetadataLoader: async () => ({
+        metadata: {
+          deepseek: {
+            id: 'deepseek',
+            models: { 'deepseek-v4-flash': { limit: { context: 260, output: 100 } } },
+          },
+        },
+      }),
+    });
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await finishedTurn(runtime, session.id, 'first question');
+    await finishedTurn(runtime, session.id, 'second question');
+    await finishedTurn(runtime, session.id, 'third question');
+    await finishedTurn(runtime, session.id, 'fourth question');
+    const before = await records(runtime, session.id);
+
+    expect((await stage(runtime, session.id, before[6].info.id)).status).toBe(200);
+    expect((await commit(runtime, session.id)).status).toBe(204);
+
+    const seed = (await storedSession(runtime, session.id)).metadata._fe_compactionSeed;
+    expect(seed).toMatch(/The oldest \d+ message\(s\) are left out because the transcript did not fit the model's context window\./);
+    expect(seed).toContain('### user\nthird question');
+    expect(seed).not.toContain('first question');
+    expect(seed).not.toContain('fourth question');
+  });
+
+  test('leaves no seed when the commit cuts everything the engine saw', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await finishedTurn(runtime, session.id, 'first question');
+    const stream = await openStream(runtime);
+    const collected = readSseEvents(stream, (frames) => ofType(frames, 'session.compaction.ended').length > 0);
+    expect((await compact(runtime, session.id)).status).toBe(200);
+    await collected;
+    await idle(runtime, session.id);
+    // No run has taken the compaction seed yet, so it is still on the session.
+    expect((await storedSession(runtime, session.id)).metadata._fe_compactionSeed).toContain('Summary text.');
+    const [first] = await records(runtime, session.id);
+
+    expect((await stage(runtime, session.id, first.info.id)).status).toBe(200);
+    expect((await commit(runtime, session.id)).status).toBe(204);
+
+    expect(await records(runtime, session.id)).toEqual([]);
+    const stored = await storedSession(runtime, session.id);
+    expect(stored.revert).toBeUndefined();
+    expect(stored.metadata._fe_haocodeSessionId).toBeUndefined();
+    expect(stored.metadata._fe_compactionSeed).toBeUndefined();
+  });
+});
+
+describe('single message read', () => {
+  test('answers one message in the wire shape and 404s what it does not have', async () => {
+    const runtime = await createRuntime();
+    await configureDeepSeek(runtime.baseUrl);
+    const session = await createSession(runtime);
+    await finishedTurn(runtime, session.id, 'first question');
+    const records = await fetch(`${runtime.baseUrl}/session/${session.id}/message`).then((item) => item.json());
+
+    const assistant = await v2(runtime, `/session/${session.id}/message/${records[1].info.id}`);
+    expect(assistant.status).toBe(200);
+    const wire = (await assistant.json()).data;
+    expect(wire.id).toBe(records[1].info.id);
+    expect(wire.type).toBe('assistant');
+    expect(wire.content.map((item) => item.type)).toEqual(['text', 'tool', 'text']);
+    expect(wire.content[0].text).toBe('hello ');
+
+    const user = await v2(runtime, `/session/${session.id}/message/${records[0].info.id}`).then((item) => item.json());
+    expect(user.data.id).toBe(records[0].info.id);
+    expect(user.data.type).toBe('user');
+    expect(user.data.text).toBe('first question');
+
+    // An unprefixed caller reads the record the list returns.
+    const raw = await fetch(`${runtime.baseUrl}/session/${session.id}/message/${records[0].info.id}`).then((item) => item.json());
+    expect(raw).toEqual({ info: records[0].info, parts: records[0].parts });
+
+    const unknownMessage = await v2(runtime, `/session/${session.id}/message/msg_nope`);
+    expect(unknownMessage.status).toBe(404);
+    expect(await unknownMessage.json()).toMatchObject({ _tag: 'MessageNotFoundError' });
+
+    const unknownSession = await v2(runtime, `/session/ses_missing/message/${records[0].info.id}`);
+    expect(unknownSession.status).toBe(404);
+    expect(await unknownSession.json()).toMatchObject({ _tag: 'SessionNotFoundError' });
+
+    // The unprefixed routes answer with the error text their older callers read.
+    const rawUnknownMessage = await fetch(`${runtime.baseUrl}/session/${session.id}/message/msg_nope`);
+    expect(rawUnknownMessage.status).toBe(404);
+    expect(await rawUnknownMessage.json()).toEqual({ error: 'Message not found.' });
+    const rawUnknownSession = await fetch(`${runtime.baseUrl}/session/ses_missing/message/${records[0].info.id}`);
+    expect(rawUnknownSession.status).toBe(404);
+    expect(await rawUnknownSession.json()).toEqual({ error: 'Session not found.' });
+  });
 });

@@ -115,6 +115,30 @@ describe('OpenCode upgrade routes', () => {
     });
   });
 
+  it('never announces an OpenCode release for the HaoCode engine and does not ask the registry', async () => {
+    globalThis.fetch = vi.fn(async (url) => {
+      if (String(url).endsWith('/api/info')) return jsonResponse({ version: '2.3.0', _fe_agentEngine: 'haocode' });
+      return jsonResponse({ version: '9.9.9' });
+    });
+    const { app } = createApp({ getOpenCodeUpgradeCapability: () => ({ supported: false, manager: 'external', reason: 'external' }) });
+
+    const response = await request(app)
+      .get('/api/opencode/upgrade-status')
+      .expect(200);
+
+    expect(response.body).toEqual({
+      available: false,
+      currentVersion: '2.3.0',
+      latestVersion: null,
+      upgrade: {
+        supported: false,
+        manager: 'external',
+        reason: 'external',
+      },
+    });
+    expect(globalThis.fetch.mock.calls.map(([url]) => String(url))).toEqual(['http://127.0.0.1:4096/api/info']);
+  });
+
   it('runs the managed CLI and leaves restart to the existing Reload action', async () => {
     globalThis.fetch = vi.fn();
     const { app, dependencies } = createApp({ getOpenCodeUpgradeCapability: () => supportedCapability });

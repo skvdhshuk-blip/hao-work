@@ -129,6 +129,7 @@ in that user's sessions. On the fallback path the same rules are merged into
 - `packages/web/server/lib/opencode/shared.js`: shared utilities for config, markdown, skills, and git helpers.
 - `packages/web/server/lib/opencode/atomic-write.js`: `writeFileAtomic(filePath, content)`, the one atomic file replace for files OpenCode watches (same-directory temp file, fsync, rename; mode of an existing file kept; a symlink, dangling or not, is followed to its file; a read-only file is refused like an in-place write; on Windows a rename refused with EPERM/EACCES/EBUSY falls back to a direct write). Used by `shared.js` and the VS Code extension host's `opencodeConfig.ts`.
 - `packages/web/server/lib/opencode/config-v2.js`: the canonical OpenCode 2 shape layer — section-key resolution (v2 first, v1 fallback), permission map -> rule array translation, model `provider/model#variant` split/join, and the agent/command/MCP/provider/plugin entity conversions. Pure functions with no filesystem access; `packages/vscode/src/opencode-config-v2.ts` re-exports it so the web server and the extension host cannot write different files. See "Entity routes (v2 shapes)" below.
+- `packages/web/server/lib/opencode/command-template.js`: `expandCommandTemplate(template, argumentsText)`, the one argument expansion for a saved command's template. `$ARGUMENTS` takes the whole argument text, `$1`..`$9` take positional arguments (quoted, single-quoted or bare words) and the highest position the template uses takes the rest joined by spaces, and a template with no placeholder gets the arguments appended when there are any. A template that is not text, or is blank, expands to `null`. The scheduled-task runner re-exports it as `expandCommandGoalObjective` and the HaoCode compatibility server's command route calls it, so one rule serves both.
 - `packages/web/server/lib/opencode/worktree-directory.js`: resolves OpenCode's `worktree.directory` into the absolute parent directory for new worktrees — relative paths start at the canonical checkout, absolute paths are used as-is, and a leading `~` means home. Pure; `shared.js` reads the merged config on the canonical checkout and the VS Code extension host re-exports the module through `packages/vscode/src/worktree-directory.ts`, so both runtimes put worktrees in the same place. Null when unset, so `packages/web/server/lib/git/service.js` keeps the data-dir default.
 - `packages/web/server/lib/ui-auth/ui-auth.js`: UI session authentication runtime (outside OpenCode module).
 - `packages/web/server/lib/ui-auth/ui-passkeys.js`: UI passkey storage and WebAuthn registration/authentication helpers (outside OpenCode module).
@@ -137,10 +138,13 @@ in that user's sessions. On the fallback path the same rules are merged into
 `auth.js` is read-only. OpenCode 2.x owns every credential and, since 2.0.20,
 hands them back over `GET /api/credential`, secrets included. OpenChamber needs
 the raw credential for provider quota lookups, voice keys and routing, so
-`readOpenCodeCredentials()` asks the running OpenCode, through the connection
-`server/index.js` wires with `configureOpenCodeCredentials()`. Concurrent
-callers share one request; nothing is cached between calls. A failed read
-throws, so an unreachable OpenCode never reads as "no keys".
+`readOpenCodeCredentials()` reads through the source `server/index.js` wires
+with `configureOpenCodeCredentials()`. With the HaoCode engine that source is
+the compatibility runtime's own `credentials` object, read in-process, because
+HaoCode keeps credentials in its state and has no such route;
+`openCodeCredentialSource()` is the same contract against a running OpenCode.
+Concurrent callers share one request; nothing is cached between calls. A failed
+read throws, so an unreachable source never reads as "no keys".
 
 Clients never get that list. `GET /api/credential` (any spelling OpenCode
 routes the same way, matched by `isCredentialListRequest` in
@@ -280,7 +284,7 @@ Replacing an entire array discards comments inside untouched entries, so equal-l
   - `PUT /api/config/settings`
   - `GET /api/config/opencode-resolution`
   - `POST /api/opencode/upgrade` (enforces the active runtime's upgrade capability, shares concurrent upgrade requests and runs the resolved CLI with `upgrade`; the existing Reload action restarts managed OpenCode afterwards)
-  - `GET /api/opencode/upgrade-status` (returns version availability plus the authoritative `upgrade.supported`, `upgrade.manager`, and `upgrade.reason` capability)
+  - `GET /api/opencode/upgrade-status` (returns version availability plus the authoritative `upgrade.supported`, `upgrade.manager`, and `upgrade.reason` capability; for an engine that reports `_fe_agentEngine: 'haocode'` it answers `available: false` without asking the registry, because that version is the OpenCode 2 wire the engine speaks)
   - `GET /api/provider/:providerId/source`
   - `PUT /api/provider` (create/update custom OpenAI-compatible provider config in OpenCode user/project/custom layers via `scope`; secrets stay in auth via the OpenCode auth API)
   - `POST /api/provider/discover-models` (user-initiated custom-provider model discovery; fetches the configured `/models` path server-side and optionally enriches exact model matches from the shared models.dev cache). A form with a client certificate (`tls`) presents it on an `https` endpoint as OpenCode would: `{file:...}` and `{env:...}` are resolved here, the request goes through `node:https` on a connection of its own (the global fetch takes no certificate in Node, and the shared agent pools sockets without the passphrase in its key), and redirects are not followed.

@@ -119,6 +119,7 @@ test('invalid top-level collection shapes are normalized defensively', async () 
     questions: 'bad',
     todos: [],
     interrupts: [],
+    heldRuns: [],
     autoDecisions: [],
     providers: [],
     customProviders: [],
@@ -131,7 +132,25 @@ test('invalid top-level collection shapes are normalized defensively', async () 
   expect(await store.getStatus()).toEqual({});
   expect(await store.getPermissions()).toEqual([]);
   expect(await store.getQuestions()).toEqual([]);
+  expect(await store.read((state) => state.heldRuns)).toEqual({});
   expect(await store.getConfig()).toEqual({});
+});
+
+test('a session whose waiting runs are not a list is dropped from the queue', async () => {
+  const root = await makeRoot();
+  await fs.writeFile(path.join(root, 'runtime-state.json'), JSON.stringify({
+    version: 1,
+    heldRuns: {
+      ses_damaged: { parentMessageId: 'msg_1', request: { action: 'run', prompt: 'hello' } },
+      ses_empty: null,
+      ses_intact: [{ parentMessageId: 'msg_2', request: { action: 'run', prompt: 'later' } }],
+    },
+  }));
+  const store = createHaoCodeStore({ rootDir: root, logger: { warn() {}, error() {} } });
+
+  expect(await store.read((state) => state.heldRuns)).toEqual({
+    ses_intact: [{ parentMessageId: 'msg_2', request: { action: 'run', prompt: 'later' } }],
+  });
 });
 
 test('recovery continues even when the logger throws', async () => {
