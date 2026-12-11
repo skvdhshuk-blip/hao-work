@@ -5255,9 +5255,10 @@ const handleInvoke = async (browserWindow, command, args = {}) => {
         await state.updateCheck.catch(() => null);
       }
       applyUpdaterChannel(readUpdateChannel());
+      const currentVersion = APP_VERSION;
       const check = checkForDesktopUpdate({
         autoUpdater,
-        currentVersion: APP_VERSION,
+        currentVersion,
         pendingUpdate: state.pendingUpdate,
       });
       state.updateCheck = check;
