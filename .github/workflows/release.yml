@@ -233,6 +233,7 @@ jobs:
           # rebuild-native.mjs reads this to target the right arch when
           # cross-building (runner is arm64; x64 matrix needs the hint).
           ELECTRON_BUILDER_ARCH: ${{ matrix.arch }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           bun run build:web-assets
           bun run prepare:ripgrep
@@ -382,6 +383,8 @@ jobs:
       - name: Prepare HaoCode runtime
         working-directory: packages/electron
         shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         # Stages PHP + Composer vendor + tokimo sandbox runner (svc included
         # on Windows) so package.mjs's extraResources picks them up.
         run: bun run prepare:haocode-runtime
@@ -488,6 +491,7 @@ jobs:
         working-directory: packages/electron
         env:
           OPENCHAMBER_TARGET_ARCH: ${{ matrix.arch }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           bun run build:web-assets

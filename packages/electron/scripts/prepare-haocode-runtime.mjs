@@ -49,9 +49,18 @@ const gitBlobSha = (buffer) => createHash('sha1')
   .update(buffer)
   .digest('hex');
 
+// Unauthenticated api.github.com calls share the runner's IP quota and come
+// back 403 once it is spent, which failed the Linux release builds.
+const githubApiHeaders = () => {
+  const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'hao-work-runtime-builder' };
+  const token = process.env.GITHUB_TOKEN;
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+};
+
 const expectedBlobSha = async () => {
   const response = await fetch(`https://api.github.com/repos/NativePHP/php-bin/contents/${relativeArchivePath}?ref=${phpBinRelease}`, {
-    headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'hao-work-runtime-builder' },
+    headers: githubApiHeaders(),
   });
   if (!response.ok) throw new Error(`Unable to verify PHP runtime metadata (${response.status}).`);
   const metadata = await response.json();
