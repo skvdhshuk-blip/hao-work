@@ -28,18 +28,29 @@ type Options = {
 
 const stripExtension = (file: string) => file.replace(/\.(tsx?|jsx?)$/, '');
 
-function shimPlugin(uiSource: string): Plugin {
+// Vite reports resolved ids with forward slashes on every platform, while
+// `path.join` writes the platform separator into the keys. Without this the
+// shims never match on Windows and the bundle pulls in the real modules, among
+// them the worker that an IIFE build cannot emit.
+const toPosixPath = (file: string) => file.replace(/\\/g, '/');
+
+export function createShimLookup(uiSource: string): (resolvedId: string) => string | null {
   const shims = new Map(Object.entries(SHARE_DOCUMENT_SHIMS).map(([target, shim]) => [
-    path.join(uiSource, target),
-    path.join(uiSource, shim),
+    toPosixPath(path.join(uiSource, target)),
+    toPosixPath(path.join(uiSource, shim)),
   ]));
+  return (resolvedId) => shims.get(stripExtension(toPosixPath(resolvedId.split('?')[0]))) ?? null;
+}
+
+function shimPlugin(uiSource: string): Plugin {
+  const lookup = createShimLookup(uiSource);
   return {
     name: 'openchamber-share-document-shims',
     enforce: 'pre',
     async resolveId(source, importer, options) {
       const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
       if (!resolved) return null;
-      return shims.get(stripExtension(resolved.id.split('?')[0])) ?? null;
+      return lookup(resolved.id);
     },
   };
 }
