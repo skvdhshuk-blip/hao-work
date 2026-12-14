@@ -182,6 +182,7 @@
       "synopsis": "Desktop runtime for Hao Work",
       "icon": "resources/icons/app-icon.png",
       "executableName": "hao-work",
+      "packageName": "hao-work",
       "artifactName": "Hao-Work-${version}-linux-${arch}.${ext}",
       "desktop": {
         "entry": {
