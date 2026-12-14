@@ -28,7 +28,7 @@ const run = (command, args, options = {}) => {
     ...options,
   });
   if (result.status !== 0) {
-    throw new Error(`Command failed: ${command} ${args.join(' ')}\n${result.stderr || result.stdout || ''}`.trim());
+    throw new Error(`Command failed: ${command} ${args.join(' ')}\n${result.error?.message || result.stderr || result.stdout || ''}`.trim());
   }
   return result;
 };
@@ -110,6 +110,9 @@ const prepareBridge = () => {
   run('composer', ['install', '--no-dev', '--classmap-authoritative', '--no-interaction'], {
     cwd: bridgeRoot,
     stdio: 'inherit',
+    // Windows installs composer as composer.bat, and Node refuses to spawn
+    // batch files without a shell (EINVAL).
+    shell: process.platform === 'win32',
   });
   const destination = path.join(outputRoot, 'bridge');
   fs.cpSync(bridgeRoot, destination, {
@@ -127,7 +130,7 @@ const prepareBridge = () => {
 const sandboxAssets = () => {
   const arch = resolveTargetArchitecture().node;
   if (process.platform === 'darwin') return ['haocode-sandbox-darwin-arm64'];
-  if (process.platform === 'linux') return [`haocode-sandbox-linux-${arch}`];
+  if (process.platform === 'linux') return [`haocode-sandbox-linux-${arch === 'x64' ? 'amd64' : arch}`];
   if (process.platform === 'win32') {
     return ['haocode-sandbox-windows-amd64.exe', 'haocode-sandbox-svc-windows-amd64.exe'];
   }
@@ -150,7 +153,9 @@ const prepareSandboxRunner = async () => {
   fs.rmSync(destination, { recursive: true, force: true });
   fs.mkdirSync(destination, { recursive: true });
   for (const asset of assets) {
-    const expected = await (await fetch(`${sandboxReleaseBase}/${sandboxReleaseTag}/${asset}.sha256`)).text();
+    const sidecar = await fetch(`${sandboxReleaseBase}/${sandboxReleaseTag}/${asset}.sha256`);
+    if (!sidecar.ok) throw new Error(`Unable to read sandbox asset ${asset} SHA256 sidecar (${sidecar.status}).`);
+    const expected = await sidecar.text();
     const expectedSha = expected.trim().split(/\s+/)[0];
     if (!/^[a-f0-9]{64}$/.test(expectedSha)) {
       throw new Error(`Sandbox asset ${asset} has an invalid SHA256 sidecar.`);
