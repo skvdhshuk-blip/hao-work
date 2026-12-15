@@ -194,7 +194,7 @@ jobs:
           - target: aarch64-apple-darwin
             arch: arm64
             platform: darwin-aarch64
-            runner: macos-26
+            runner: macos-15
           - target: x86_64-apple-darwin
             arch: x64
             platform: darwin-x86_64

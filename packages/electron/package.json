@@ -109,6 +109,8 @@
       "!**/node_modules/7zip-bin/!(${os})/**/*",
       "!**/node_modules/7zip-bin/win/!(${arch}){,/**}",
       "!node_modules/node-pty/prebuilds/!(${platform}-${arch}){,/**}",
+      "!**/node_modules/onnxruntime-node/bin/*/!(${platform}){,/**}",
+      "!**/node_modules/onnxruntime-node/bin/*/${platform}/!(${arch}){,/**}",
       "!**/node_modules/@vscode/ripgrep-*{,/**}"
     ],
     "extraResources": [
