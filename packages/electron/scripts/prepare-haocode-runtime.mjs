@@ -14,6 +14,12 @@ const outputRoot = path.join(electronRoot, 'resources', 'haocode-runtime');
 const cacheRoot = path.join(electronRoot, '.cache', 'php-runtime');
 const phpBinRelease = '1.2.0';
 const phpVersion = process.env.HAOWORK_PHP_VERSION || '8.4';
+// Pinned Composer PHAR run with the staged PHP 8.4 binary on macOS, where
+// Homebrew no longer ships x86_64 bottles and setup-php fails on newer runners.
+const composerVersion = '2.11.4';
+const composerSha256 = '564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de';
+const composerUrl = `https://getcomposer.org/download/${composerVersion}/composer.phar`;
+const composerPharPath = path.join(cacheRoot, `composer-${composerVersion}.phar`);
 // Pinned to the Composer-locked SDK version so the staged sandbox runner
 // matches the bridge's vendored PHP code. Bump together with composer.lock.
 const sandboxReleaseTag = process.env.HAOWORK_SANDBOX_RELEASE_TAG || 'v1.14.0';
@@ -101,19 +107,47 @@ const extractPhp = () => {
     fs.mkdirSync(path.dirname(destination), { recursive: true });
     fs.copyFileSync(candidates[0], destination);
     if (process.platform !== 'win32') fs.chmodSync(destination, 0o755);
+    return destination;
   } finally {
     fs.rmSync(temporary, { recursive: true, force: true });
   }
 };
 
-const prepareBridge = () => {
-  run('composer', ['install', '--no-dev', '--classmap-authoritative', '--no-interaction'], {
-    cwd: bridgeRoot,
-    stdio: 'inherit',
-    // Windows installs composer as composer.bat, and Node refuses to spawn
-    // batch files without a shell (EINVAL).
-    shell: process.platform === 'win32',
-  });
+const ensureComposerPhar = async () => {
+  fs.mkdirSync(path.dirname(composerPharPath), { recursive: true });
+  if (fs.existsSync(composerPharPath)) {
+    const currentSha = createHash('sha256').update(fs.readFileSync(composerPharPath)).digest('hex');
+    if (currentSha === composerSha256) return composerPharPath;
+    fs.rmSync(composerPharPath, { force: true });
+  }
+  const response = await fetch(composerUrl);
+  if (!response.ok) throw new Error(`Unable to download Composer ${composerVersion} (${response.status}).`);
+  const buffer = Buffer.from(await response.arrayBuffer());
+  const actualSha = createHash('sha256').update(buffer).digest('hex');
+  if (actualSha !== composerSha256) {
+    throw new Error(`Downloaded Composer ${composerVersion} failed SHA256 verification.`);
+  }
+  fs.writeFileSync(composerPharPath, buffer, { mode: 0o644 });
+  return composerPharPath;
+};
+
+const prepareBridge = async (stagedPhpPath) => {
+  const composerArgs = ['install', '--no-dev', '--classmap-authoritative', '--no-interaction'];
+  if (process.platform === 'darwin') {
+    const phar = await ensureComposerPhar();
+    run(stagedPhpPath, [phar, ...composerArgs], {
+      cwd: bridgeRoot,
+      stdio: 'inherit',
+    });
+  } else {
+    run('composer', composerArgs, {
+      cwd: bridgeRoot,
+      stdio: 'inherit',
+      // Windows installs composer as composer.bat, and Node refuses to spawn
+      // batch files without a shell (EINVAL).
+      shell: process.platform === 'win32',
+    });
+  }
   const destination = path.join(outputRoot, 'bridge');
   fs.cpSync(bridgeRoot, destination, {
     recursive: true,
@@ -180,8 +214,8 @@ const main = async () => {
   if (!/^8\.[3-9]$/.test(phpVersion)) throw new Error(`Invalid HAOWORK_PHP_VERSION: ${phpVersion}`);
   fs.rmSync(outputRoot, { recursive: true, force: true });
   await ensureArchive();
-  extractPhp();
-  prepareBridge();
+  const stagedPhpPath = extractPhp();
+  await prepareBridge(stagedPhpPath);
   const stagedSandboxRunner = await prepareSandboxRunner();
   fs.writeFileSync(path.join(outputRoot, 'runtime.json'), `${JSON.stringify({
     php: `php/${binaryName}`,

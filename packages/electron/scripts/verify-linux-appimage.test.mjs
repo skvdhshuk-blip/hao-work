@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { LINUX_IDENTITY } from '../linux-identity.mjs';
 import { linuxAppImageArchSuffix, readElfArchitecture, verifyExtractedPayload } from './verify-linux-appimage.mjs';
@@ -149,4 +150,14 @@ test('fails when .DirIcon is dangling', () => {
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('Linux app-icon.png stays square and within the 512px hicolor theme limit', () => {
+  const iconPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../resources/icons/app-icon.png');
+  const header = fs.readFileSync(iconPath).subarray(0, 24);
+  assert.ok(header.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])));
+  const width = header.readUInt32BE(16);
+  const height = header.readUInt32BE(20);
+  assert.equal(width, height);
+  assert.ok(width > 0 && width <= 512, `expected <= 512px, got ${width}x${height}`);
 });

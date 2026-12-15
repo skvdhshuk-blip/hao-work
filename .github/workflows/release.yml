@@ -117,21 +117,38 @@ jobs:
     if: ${{ github.event.inputs.finish_published_release != 'true' }}
     runs-on: ubuntu-24.04
     steps:
+      - name: Check npm publishing credentials
+        id: npm_auth
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [[ -n "$NPM_TOKEN" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "NPM_TOKEN is not configured; skipping npm publish."
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ steps.npm_auth.outputs.enabled == 'true' }}
 
       - name: Setup bun
+        if: ${{ steps.npm_auth.outputs.enabled == 'true' }}
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
 
       - name: Setup Node.js
+        if: ${{ steps.npm_auth.outputs.enabled == 'true' }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '26'
           registry-url: 'https://registry.npmjs.org'
 
       - name: Install dependencies
+        if: ${{ steps.npm_auth.outputs.enabled == 'true' }}
         run: bun install --frozen-lockfile
 
       - name: Build packages
+        if: ${{ steps.npm_auth.outputs.enabled == 'true' }}
         run: bun run build
 
       # Both packages are packed and published with bun so the
@@ -139,18 +156,19 @@ jobs:
       # rewritten to the released version. npm leaves it in place and the
       # published tarball then fails to install.
       - name: Publish SDK to npm
-        if: ${{ github.event.inputs.dry_run != 'true' }}
+        if: ${{ steps.npm_auth.outputs.enabled == 'true' && github.event.inputs.dry_run != 'true' }}
         working-directory: packages/sdk
         run: bun publish --access public
         env:
           NPM_CONFIG_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Create npm tarball
+        if: ${{ steps.npm_auth.outputs.enabled == 'true' }}
         working-directory: packages/web
         run: bun pm pack
 
       - name: Upload npm tarball to release
-        if: ${{ github.event.inputs.dry_run != 'true' }}
+        if: ${{ steps.npm_auth.outputs.enabled == 'true' && github.event.inputs.dry_run != 'true' }}
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: v${{ needs.create-release.outputs.version }}
@@ -160,7 +178,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish to npm
-        if: ${{ github.event.inputs.dry_run != 'true' }}
+        if: ${{ steps.npm_auth.outputs.enabled == 'true' && github.event.inputs.dry_run != 'true' }}
         working-directory: packages/web
         run: bun publish --access public
         env:
@@ -192,17 +210,24 @@ jobs:
         with:
           node-version: '26'
 
-      - name: Setup PHP
-        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240 # 2.37.2
-        with:
-          php-version: '8.4'
-          tools: composer:v2
-
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Check Apple signing credentials
+        id: apple_signing
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          if [[ -n "$APPLE_CERTIFICATE" && -n "$APPLE_CERTIFICATE_PASSWORD" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "APPLE_CERTIFICATE is not configured; building unsigned macOS artifacts."
+          fi
 
       - name: Install Apple Certificate
+        if: ${{ steps.apple_signing.outputs.enabled == 'true' }}
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -230,6 +255,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          CSC_IDENTITY_AUTO_DISCOVERY: ${{ steps.apple_signing.outputs.enabled == 'true' && 'true' || 'false' }}
           # rebuild-native.mjs reads this to target the right arch when
           # cross-building (runner is arm64; x64 matrix needs the hint).
           ELECTRON_BUILDER_ARCH: ${{ matrix.arch }}
@@ -251,6 +277,7 @@ jobs:
           bunx electron-builder --mac --${{ matrix.arch }} --publish=never
 
       - name: Verify signature + entitlements + notarization
+        if: ${{ steps.apple_signing.outputs.enabled == 'true' }}
         run: |
           set -euo pipefail
 
@@ -306,6 +333,28 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Verify unsigned macOS app bundle
+        if: ${{ steps.apple_signing.outputs.enabled != 'true' }}
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+
+          APP_DIR="packages/electron/dist/mac"
+          [ -d "packages/electron/dist/mac-arm64" ] && APP_DIR="packages/electron/dist/mac-arm64"
+
+          APP_PATH=$(find "$APP_DIR" -maxdepth 2 -name "*.app" -print -quit)
+          if [ -z "$APP_PATH" ]; then
+            echo "Error: .app not found under packages/electron/dist/mac*"
+            ls -la packages/electron/dist/
+            exit 1
+          fi
+
+          echo "Verified unsigned macOS app bundle at $APP_PATH"
+          if [ "$TARGET_ARCH" = "arm64" ]; then
+            codesign -v "$APP_PATH/Contents/MacOS/Hao Work"
+          fi
 
       - name: Upload DMG / ZIP / blockmaps to release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
